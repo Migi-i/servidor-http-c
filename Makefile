@@ -10,7 +10,7 @@ build: $(BIN)
 
 $(BIN): $(SRC) src/server.h src/http.h src/mime.h
 	mkdir -p build
-	$(CC) $(CFLAGS) -o $(BIN) $(SRC)
+	$(CC) $(CFLAGS) -o $(BIN) $(SRC) -lz
 
 run: build
 	./$(BIN) --port $(PORT) --root www

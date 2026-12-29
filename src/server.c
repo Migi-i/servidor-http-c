@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #define BACKLOG 128
 #define REQUEST_BUFFER_SIZE 16384
@@ -166,9 +167,74 @@ static int etag_matches(const char *if_none_match, const char *etag)
     return 0;
 }
 
+static int accepts_gzip(const char *accept_encoding)
+{
+    if (accept_encoding == NULL) return 0;
+    const char *p = accept_encoding;
+    while ((p = strcasestr(p, "gzip")) != NULL) {
+        const char *after = p + 4;
+        /* respeita gzip;q=0 */
+        const char *semi = strchr(after, ';');
+        const char *comma = strchr(after, ',');
+        if (semi != NULL && (comma == NULL || semi < comma) &&
+            strstr(semi, "q=0") != NULL &&
+            (comma == NULL || strstr(semi, "q=0") < comma)) {
+            p = after;
+            continue;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int is_compressible(const char *mime)
+{
+    return strncmp(mime, "text/", 5) == 0 ||
+           strncmp(mime, "application/json", 16) == 0 ||
+           strncmp(mime, "application/javascript", 22) == 0 ||
+           strncmp(mime, "image/svg+xml", 13) == 0;
+}
+
+/* Comprime o arquivo inteiro em memoria com gzip. Retorna malloc'd e
+   o tamanho em out_length, ou NULL se nao valer a pena ou falhar. */
+static unsigned char *gzip_file(FILE *file, long size, size_t *out_length)
+{
+    if (size <= 0 || size > 16 * 1024 * 1024) return NULL;
+    unsigned char *input = malloc((size_t)size);
+    if (input == NULL) return NULL;
+    if (fread(input, 1, (size_t)size, file) != (size_t)size) {
+        free(input);
+        return NULL;
+    }
+    uLong bound = compressBound((uLong)size) + 64;
+    unsigned char *output = malloc(bound);
+    if (output == NULL) { free(input); return NULL; }
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    stream.next_in = input;
+    stream.avail_in = (uInt)size;
+    stream.next_out = output;
+    stream.avail_out = (uInt)bound;
+    /* 31 = janela 15 + cabecalho gzip */
+    if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 31, 8,
+                     Z_DEFAULT_STRATEGY) != Z_OK) {
+        free(input); free(output); return NULL;
+    }
+    int result = deflate(&stream, Z_FINISH);
+    size_t produced = stream.total_out;
+    deflateEnd(&stream);
+    free(input);
+    if (result != Z_STREAM_END || produced >= (size_t)size) {
+        free(output);
+        return NULL;
+    }
+    *out_length = produced;
+    return output;
+}
+
 static long send_file(int fd, const char *file_path, int keep_alive,
                       int head_only, const char *if_none_match,
-                      int *status_out)
+                      const char *accept_encoding, int *status_out)
 {
     struct stat st;
     if (stat(file_path, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -176,17 +242,27 @@ static long send_file(int fd, const char *file_path, int keep_alive,
         return send_error_page(fd, 404, keep_alive, head_only);
     }
 
-    char etag[80];
+    const char *mime = mime_type_for_path(file_path);
+    int use_gzip = accepts_gzip(accept_encoding) && is_compressible(mime);
+
+    char etag[96];
     make_etag(&st, etag, sizeof(etag));
-    char extra[256];
+    if (use_gzip) {
+        /* variante comprimida tem ETag propria */
+        size_t len = strlen(etag);
+        if (len >= 2 && len + 4 < sizeof(etag)) {
+            strcpy(etag + len - 1, "-gz\"");
+        }
+    }
+    char extra[512];
     snprintf(extra, sizeof(extra),
-             "ETag: %s\r\nCache-Control: public, max-age=0, must-revalidate\r\n",
-             etag);
+             "ETag: %s\r\nCache-Control: public, max-age=0, must-revalidate\r\n"
+             "Vary: Accept-Encoding\r\n%s",
+             etag, use_gzip ? "Content-Encoding: gzip\r\n" : "");
 
     if (etag_matches(if_none_match, etag)) {
         *status_out = 304;
-        if (send_headers(fd, 304, mime_type_for_path(file_path), 0,
-                         keep_alive, extra) != 0) {
+        if (send_headers(fd, 304, mime, 0, keep_alive, extra) != 0) {
             return 0;
         }
         return 0;
@@ -198,9 +274,40 @@ static long send_file(int fd, const char *file_path, int keep_alive,
         return send_error_page(fd, 404, keep_alive, head_only);
     }
 
+    if (use_gzip) {
+        size_t compressed_length = 0;
+        unsigned char *compressed = gzip_file(file, (long)st.st_size,
+                                              &compressed_length);
+        fclose(file);
+        if (compressed != NULL) {
+            *status_out = 200;
+            if (send_headers(fd, 200, mime, (long)compressed_length,
+                             keep_alive, extra) != 0) {
+                free(compressed);
+                return 0;
+            }
+            if (head_only) {
+                free(compressed);
+                return 0;
+            }
+            int ok = send_all(fd, compressed, compressed_length);
+            free(compressed);
+            return ok == 0 ? (long)compressed_length : 0;
+        }
+        /* gzip nao compensou: cai para o envio comum reabrindo */
+        file = fopen(file_path, "rb");
+        if (file == NULL) {
+            *status_out = 404;
+            return send_error_page(fd, 404, keep_alive, head_only);
+        }
+        snprintf(extra, sizeof(extra),
+                 "ETag: %s\r\nCache-Control: public, max-age=0, must-revalidate\r\n"
+                 "Vary: Accept-Encoding\r\n", etag);
+    }
+
     *status_out = 200;
-    if (send_headers(fd, 200, mime_type_for_path(file_path),
-                     (long)st.st_size, keep_alive, extra) != 0) {
+    if (send_headers(fd, 200, mime, (long)st.st_size, keep_alive,
+                     extra) != 0) {
         fclose(file);
         return 0;
     }
@@ -530,7 +637,8 @@ static void handle_connection(int client_fd, const char *root_dir,
             } else {
                 bytes_sent = send_file(client_fd, full_path,
                                        request.keep_alive, head_only,
-                                       request.if_none_match, &status);
+                                       request.if_none_match,
+                                       request.accept_encoding, &status);
             }
         }
         free(body);

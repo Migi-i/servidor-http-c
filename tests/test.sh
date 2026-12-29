@@ -119,6 +119,14 @@ check "304 vem sem corpo" "0" "$SIZE_DOWN"
 STATUS=$(curl -s -H 'If-None-Match: "etag-velha"' -o /dev/null -w '%{http_code}' "$BASE/style.css")
 check "If-None-Match diferente retorna 200" "200" "$STATUS"
 
+# 8h. Gzip para texto quando o cliente aceita
+HEADERS=$(curl -s -H 'Accept-Encoding: gzip' -D - -o /tmp/corpo.gz "$BASE/style.css")
+check_contains "Accept-Encoding gzip recebe Content-Encoding" "Content-Encoding: gzip" "$HEADERS"
+check "Corpo gzip descomprime igual ao original" "$(cat www/style.css)" "$(gzip -dc /tmp/corpo.gz)"
+HEADERS=$(curl -s -D - -o /dev/null "$BASE/style.css")
+case "$HEADERS" in *"Content-Encoding"*) GZIP_SEM_PEDIR="sim";; *) GZIP_SEM_PEDIR="nao";; esac
+check "Sem Accept-Encoding nao comprime" "nao" "$GZIP_SEM_PEDIR"
+
 # 9. Keep-alive: duas requisicoes na mesma conexao do curl
 OUTPUT=$(curl -s -v "$BASE/" "$BASE/sobre.html" 2>&1)
 check_contains "Keep-alive reutiliza a conexao" "Re-using existing connection" "$OUTPUT"

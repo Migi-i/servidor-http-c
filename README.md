@@ -1,7 +1,7 @@
 # Servidor HTTP/1.1 em C
 
 Um servidor HTTP/1.1 escrito do zero em C11, usando apenas sockets POSIX.
-Sem bibliotecas HTTP, sem frameworks: o parse das requisicoes, a resolucao
+Sem bibliotecas HTTP, sem frameworks (so a zlib, para o gzip): o parse das requisicoes, a resolucao
 de caminhos e as respostas sao feitos a mao, para entender como a web
 funciona por baixo dos panos.
 
@@ -15,6 +15,8 @@ funciona por baixo dos panos.
 - Protecao contra path traversal, inclusive com caminho codificado
   (`%2e%2e`) e links simbolicos que apontam para fora da raiz
 - Keep-alive do HTTP/1.1, com timeout de conexao ociosa
+- Compressao gzip para arquivos de texto quando o cliente manda
+  `Accept-Encoding: gzip`, com `Vary: Accept-Encoding`
 - Cache com `ETag` (inode, tamanho e mtime) e `If-None-Match`: se o
   arquivo nao mudou, responde 304 sem corpo
 - Um processo filho por conexao, entao clientes lentos nao travam os outros
@@ -27,7 +29,8 @@ funciona por baixo dos panos.
 
 ## Como rodar
 
-Requisitos: Linux ou macOS, `gcc` (ou `clang`), `make` e `curl` para os testes.
+Requisitos: Linux ou macOS, `gcc` (ou `clang`), `make`, zlib (`zlib1g-dev`
+no Debian/Ubuntu) e `curl` para os testes.
 
 ```bash
 make build        # compila com -Wall -Wextra -Wpedantic, sem warnings
@@ -95,7 +98,6 @@ simples e codificado, metodo nao suportado, keep-alive, query string
 
 ## Proximos passos
 
-- Compressao gzip para arquivos de texto
 - Trocar o modelo de um processo por conexao por uma pool de threads
   ou por I/O nao bloqueante com `poll`/`epoll`
 - HTTPS com OpenSSL
