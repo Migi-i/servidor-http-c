@@ -140,25 +140,67 @@ static long send_error_page(int fd, int status, int keep_alive, int head_only)
     return body_len;
 }
 
-static long send_file(int fd, const char *file_path, int keep_alive,
-                      int head_only, int *status_out)
+/* ETag forte a partir de inode, tamanho e mtime: muda se o arquivo
+   for substituido ou editado. */
+static void make_etag(const struct stat *st, char *out, size_t out_size)
 {
+    snprintf(out, out_size, "\"%lx-%lx-%lx\"",
+             (unsigned long)st->st_ino, (unsigned long)st->st_size,
+             (unsigned long)st->st_mtime);
+}
+
+static int etag_matches(const char *if_none_match, const char *etag)
+{
+    if (if_none_match == NULL || if_none_match[0] == '\0') return 0;
+    if (strcmp(if_none_match, "*") == 0) return 1;
+    /* lista separada por virgulas, comparacao fraca (ignora W/) */
+    const char *p = if_none_match;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (p[0] == 'W' && p[1] == '/') p += 2;
+        size_t len = strcspn(p, ",");
+        while (len > 0 && (p[len-1] == ' ' || p[len-1] == '\t')) len--;
+        if (len == strlen(etag) && strncmp(p, etag, len) == 0) return 1;
+        p += strcspn(p, ",");
+    }
+    return 0;
+}
+
+static long send_file(int fd, const char *file_path, int keep_alive,
+                      int head_only, const char *if_none_match,
+                      int *status_out)
+{
+    struct stat st;
+    if (stat(file_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        *status_out = 404;
+        return send_error_page(fd, 404, keep_alive, head_only);
+    }
+
+    char etag[80];
+    make_etag(&st, etag, sizeof(etag));
+    char extra[256];
+    snprintf(extra, sizeof(extra),
+             "ETag: %s\r\nCache-Control: public, max-age=0, must-revalidate\r\n",
+             etag);
+
+    if (etag_matches(if_none_match, etag)) {
+        *status_out = 304;
+        if (send_headers(fd, 304, mime_type_for_path(file_path), 0,
+                         keep_alive, extra) != 0) {
+            return 0;
+        }
+        return 0;
+    }
+
     FILE *file = fopen(file_path, "rb");
     if (file == NULL) {
         *status_out = 404;
         return send_error_page(fd, 404, keep_alive, head_only);
     }
 
-    struct stat st;
-    if (stat(file_path, &st) != 0 || !S_ISREG(st.st_mode)) {
-        fclose(file);
-        *status_out = 404;
-        return send_error_page(fd, 404, keep_alive, head_only);
-    }
-
     *status_out = 200;
     if (send_headers(fd, 200, mime_type_for_path(file_path),
-                     (long)st.st_size, keep_alive, NULL) != 0) {
+                     (long)st.st_size, keep_alive, extra) != 0) {
         fclose(file);
         return 0;
     }
@@ -487,7 +529,8 @@ static void handle_connection(int client_fd, const char *root_dir,
                                              request.keep_alive, head_only);
             } else {
                 bytes_sent = send_file(client_fd, full_path,
-                                       request.keep_alive, head_only, &status);
+                                       request.keep_alive, head_only,
+                                       request.if_none_match, &status);
             }
         }
         free(body);

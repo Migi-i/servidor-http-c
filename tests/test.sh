@@ -109,6 +109,16 @@ check "GET /api/echo retorna 405" "405" "$STATUS"
 STATUS=$(head -c 70000 /dev/zero | tr '\0' 'a' | curl -s -X POST --data-binary @- -o /dev/null -w '%{http_code}' "$BASE/api/echo")
 check "POST com corpo gigante retorna 413" "413" "$STATUS"
 
+# 8g. ETag presente e If-None-Match retorna 304 sem corpo
+HEADERS=$(curl -s -D - -o /dev/null "$BASE/style.css")
+check_contains "GET /style.css informa ETag" "ETag:" "$HEADERS"
+ETAG=$(printf '%s' "$HEADERS" | grep -i '^ETag:' | tr -d '\r' | cut -d' ' -f2)
+read -r STATUS SIZE_DOWN <<< "$(curl -s -H "If-None-Match: $ETAG" -o /dev/null -w '%{http_code} %{size_download}' "$BASE/style.css")"
+check "If-None-Match igual retorna 304" "304" "$STATUS"
+check "304 vem sem corpo" "0" "$SIZE_DOWN"
+STATUS=$(curl -s -H 'If-None-Match: "etag-velha"' -o /dev/null -w '%{http_code}' "$BASE/style.css")
+check "If-None-Match diferente retorna 200" "200" "$STATUS"
+
 # 9. Keep-alive: duas requisicoes na mesma conexao do curl
 OUTPUT=$(curl -s -v "$BASE/" "$BASE/sobre.html" 2>&1)
 check_contains "Keep-alive reutiliza a conexao" "Re-using existing connection" "$OUTPUT"

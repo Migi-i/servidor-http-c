@@ -15,6 +15,8 @@ funciona por baixo dos panos.
 - Protecao contra path traversal, inclusive com caminho codificado
   (`%2e%2e`) e links simbolicos que apontam para fora da raiz
 - Keep-alive do HTTP/1.1, com timeout de conexao ociosa
+- Cache com `ETag` (inode, tamanho e mtime) e `If-None-Match`: se o
+  arquivo nao mudou, responde 304 sem corpo
 - Um processo filho por conexao, entao clientes lentos nao travam os outros
 - Log de requisicoes com data, IP, metodo, caminho, status e bytes
 - Encerramento limpo com Ctrl+C (SIGINT) ou SIGTERM
@@ -93,7 +95,6 @@ simples e codificado, metodo nao suportado, keep-alive, query string
 
 ## Proximos passos
 
-- Cache com `ETag` e `If-None-Match`, retornando 304 quando nada mudou
 - Compressao gzip para arquivos de texto
 - Trocar o modelo de um processo por conexao por uma pool de threads
   ou por I/O nao bloqueante com `poll`/`epoll`
