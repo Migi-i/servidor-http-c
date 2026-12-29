@@ -18,7 +18,10 @@ funciona por baixo dos panos.
 - Um processo filho por conexao, entao clientes lentos nao travam os outros
 - Log de requisicoes com data, IP, metodo, caminho, status e bytes
 - Encerramento limpo com Ctrl+C (SIGINT) ou SIGTERM
-- Metodos GET e HEAD
+- Metodos GET, HEAD e POST
+- Rota de API simples: `GET /api/status` e `POST /api/echo`, que le o
+  corpo da requisicao (ate 64 KiB, acima disso responde 413) e devolve
+  o conteudo em JSON
 
 ## Como rodar
 
@@ -70,7 +73,8 @@ Fluxo de uma requisicao:
 
 `make test` compila o servidor, sobe uma instancia em uma porta de teste
 e valida com curl: pagina inicial, tipos MIME, HEAD, 404, path traversal
-simples e codificado, metodo nao suportado, keep-alive e query string.
+simples e codificado, metodo nao suportado, keep-alive, query string
+ e a API (`/api/status`, `/api/echo` com corpo, escape JSON e 413).
 
 ## O que eu aprendi
 
@@ -89,7 +93,6 @@ simples e codificado, metodo nao suportado, keep-alive e query string.
 
 ## Proximos passos
 
-- Suporte a POST com corpo de requisicao e uma rota de API simples
 - Cache com `ETag` e `If-None-Match`, retornando 304 quando nada mudou
 - Compressao gzip para arquivos de texto
 - Trocar o modelo de um processo por conexao por uma pool de threads

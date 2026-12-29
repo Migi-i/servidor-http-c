@@ -6,6 +6,8 @@
 #define HTTP_MAX_PATH 2048
 #define HTTP_MAX_METHOD 16
 #define HTTP_MAX_VERSION 16
+#define HTTP_MAX_CONTENT_TYPE 128
+#define HTTP_MAX_HEADER_VALUE 512
 
 struct http_request {
     char method[HTTP_MAX_METHOD];
@@ -14,6 +16,9 @@ struct http_request {
     char version[HTTP_MAX_VERSION];
     int keep_alive;
     long content_length;
+    char content_type[HTTP_MAX_CONTENT_TYPE];
+    char if_none_match[HTTP_MAX_HEADER_VALUE];
+    char accept_encoding[HTTP_MAX_HEADER_VALUE];
 };
 
 /* Faz o parse de uma requisicao completa (cabecalhos terminados em linha

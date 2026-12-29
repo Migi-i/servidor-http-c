@@ -24,6 +24,7 @@
 #define REQUEST_BUFFER_SIZE 16384
 #define FILE_BUFFER_SIZE 16384
 #define KEEP_ALIVE_TIMEOUT_SEC 5
+#define MAX_BODY_SIZE 65536
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -126,7 +127,7 @@ static long send_error_page(int fd, int status, int keep_alive, int head_only)
     if (body_len < 0) {
         return 0;
     }
-    const char *extra = (status == 405) ? "Allow: GET, HEAD\r\n" : NULL;
+    const char *extra = (status == 405) ? "Allow: GET, HEAD, POST\r\n" : NULL;
     if (send_headers(fd, status, "text/html; charset=utf-8", body_len,
                      keep_alive, extra) != 0) {
         return 0;
@@ -229,37 +230,189 @@ static int resolve_path(const char *root_dir, const char *decoded_path,
     return 200;
 }
 
-/* Le ate o fim dos cabecalhos (\r\n\r\n ou \n\n). Retorna o total lido,
-   0 se o cliente fechou e -1 em erro ou requisicao grande demais. */
-static ssize_t read_request(int fd, char *buffer, size_t buffer_size)
+/* Buffer de leitura com sobra entre requisicoes (keep-alive e corpo que
+   chega junto com os cabecalhos no mesmo recv). */
+struct conn_buffer {
+    char data[REQUEST_BUFFER_SIZE];
+    size_t start;
+    size_t length; /* bytes validos a partir de start */
+};
+
+/* Le ate o fim dos cabecalhos. Retorna bytes dos cabecalhos, 0 se o
+   cliente fechou e -1 em erro ou cabecalho grande demais. Bytes apos
+   os cabecalhos ficam no buffer como inicio do corpo. */
+static ssize_t read_headers(int fd, struct conn_buffer *buf)
 {
-    size_t total = 0;
-    while (total + 1 < buffer_size) {
-        ssize_t received = recv(fd, buffer + total, buffer_size - total - 1, 0);
-        if (received < 0) {
-            if (errno == EINTR) {
-                continue;
+    for (;;) {
+        /* procura o fim dos cabecalhos no que ja foi lido */
+        if (buf->length >= 4) {
+            for (size_t i = 0; i + 3 < buf->length; i++) {
+                const char *p = buf->data + buf->start + i;
+                if (p[0] == '\r' && p[1] == '\n' && p[2] == '\r' && p[3] == '\n') {
+                    return (ssize_t)(i + 4);
+                }
             }
+        }
+        if (buf->length >= 2) {
+            for (size_t i = 0; i + 1 < buf->length; i++) {
+                const char *p = buf->data + buf->start + i;
+                if (p[0] == '\n' && p[1] == '\n') {
+                    return (ssize_t)(i + 2);
+                }
+            }
+        }
+        if (buf->start > 0) {
+            memmove(buf->data, buf->data + buf->start, buf->length);
+            buf->start = 0;
+        }
+        if (buf->length + 1 >= sizeof(buf->data)) {
+            return -1;
+        }
+        ssize_t received = recv(fd, buf->data + buf->length,
+                                sizeof(buf->data) - buf->length - 1, 0);
+        if (received < 0) {
+            if (errno == EINTR) continue;
             return -1;
         }
         if (received == 0) {
-            break;
+            return buf->length > 0 ? -1 : 0;
         }
-        total += (size_t)received;
-        buffer[total] = '\0';
-        if (strstr(buffer, "\r\n\r\n") != NULL ||
-            strstr(buffer, "\n\n") != NULL) {
-            return (ssize_t)total;
-        }
+        buf->length += (size_t)received;
     }
-    buffer[total] = '\0';
-    if (total == 0) {
+}
+
+static void consume(struct conn_buffer *buf, size_t count)
+{
+    buf->start += count;
+    buf->length -= count;
+    if (buf->length == 0) buf->start = 0;
+}
+
+/* Le exatamente count bytes do corpo, aproveitando a sobra do buffer.
+   Retorna malloc'd (com NUL extra) ou NULL em erro. */
+static char *read_body(int fd, struct conn_buffer *buf, size_t count)
+{
+    char *body = malloc(count + 1);
+    if (body == NULL) return NULL;
+    size_t done = 0;
+    size_t from_buffer = buf->length < count ? buf->length : count;
+    memcpy(body, buf->data + buf->start, from_buffer);
+    consume(buf, from_buffer);
+    done = from_buffer;
+    while (done < count) {
+        ssize_t received = recv(fd, body + done, count - done, 0);
+        if (received < 0) {
+            if (errno == EINTR) continue;
+            free(body);
+            return NULL;
+        }
+        if (received == 0) {
+            free(body);
+            return NULL;
+        }
+        done += (size_t)received;
+    }
+    body[count] = '\0';
+    return body;
+}
+
+static long send_json(int fd, int status, int keep_alive, const char *json)
+{
+    size_t len = strlen(json);
+    if (send_headers(fd, status, "application/json; charset=utf-8",
+                     (long)len, keep_alive, NULL) != 0) {
         return 0;
     }
-    if (total + 1 >= buffer_size) {
-        return -1;
+    if (send_all(fd, json, len) != 0) return 0;
+    return (long)len;
+}
+
+/* Escapa texto para caber numa string JSON. Retorna malloc'd ou NULL. */
+static char *json_escape(const char *text, size_t length)
+{
+    char *out = malloc(length * 6 + 1);
+    if (out == NULL) return NULL;
+    size_t written = 0;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char)text[i];
+        const char *replacement = NULL;
+        char unicode[8];
+        switch (c) {
+        case '"': replacement = "\\\""; break;
+        case '\\': replacement = "\\\\"; break;
+        case '\n': replacement = "\\n"; break;
+        case '\r': replacement = "\\r"; break;
+        case '\t': replacement = "\\t"; break;
+        default:
+            if (c < 0x20) {
+                snprintf(unicode, sizeof(unicode), "\\u%04x", c);
+                replacement = unicode;
+            }
+            break;
+        }
+        if (replacement != NULL) {
+            size_t rlen = strlen(replacement);
+            memcpy(out + written, replacement, rlen);
+            written += rlen;
+        } else {
+            out[written++] = (char)c;
+        }
     }
-    return (ssize_t)total;
+    out[written] = '\0';
+    return out;
+}
+
+/* Rotas de API simples. Retorna 1 se o caminho e de API (resposta ja
+   enviada e status preenchido), 0 se nao for. */
+static int handle_api(int fd, const struct http_request *request,
+                      const char *body, size_t body_length, int *status_out)
+{
+    if (strncmp(request->path, "/api/", 5) != 0 &&
+        strcmp(request->path, "/api") != 0) {
+        return 0;
+    }
+    int keep_alive = request->keep_alive;
+    if (strcmp(request->path, "/api/status") == 0) {
+        if (strcmp(request->method, "GET") != 0) {
+            *status_out = 405;
+            send_json(fd, 405, keep_alive, "{\"erro\":\"metodo nao permitido\"}\n");
+            return 1;
+        }
+        *status_out = 200;
+        send_json(fd, 200, keep_alive, "{\"status\":\"ok\",\"servidor\":\"servidor-http-c\"}\n");
+        return 1;
+    }
+    if (strcmp(request->path, "/api/echo") == 0) {
+        if (strcmp(request->method, "POST") != 0) {
+            *status_out = 405;
+            send_json(fd, 405, keep_alive, "{\"erro\":\"use POST\"}\n");
+            return 1;
+        }
+        char *escaped = json_escape(body != NULL ? body : "", body_length);
+        if (escaped == NULL) {
+            *status_out = 500;
+            send_json(fd, 500, keep_alive, "{\"erro\":\"sem memoria\"}\n");
+            return 1;
+        }
+        size_t json_size = strlen(escaped) + 128;
+        char *json = malloc(json_size);
+        if (json == NULL) {
+            free(escaped);
+            *status_out = 500;
+            send_json(fd, 500, keep_alive, "{\"erro\":\"sem memoria\"}\n");
+            return 1;
+        }
+        snprintf(json, json_size, "{\"bytes\":%zu,\"conteudo\":\"%s\"}\n",
+                 body_length, escaped);
+        free(escaped);
+        *status_out = 200;
+        send_json(fd, 200, keep_alive, json);
+        free(json);
+        return 1;
+    }
+    *status_out = 404;
+    send_json(fd, 404, keep_alive, "{\"erro\":\"rota nao encontrada\"}\n");
+    return 1;
 }
 
 static void handle_connection(int client_fd, const char *root_dir,
@@ -270,19 +423,22 @@ static void handle_connection(int client_fd, const char *root_dir,
     timeout.tv_usec = 0;
     setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
-    char *buffer = malloc(REQUEST_BUFFER_SIZE);
-    if (buffer == NULL) {
-        return;
-    }
+    struct conn_buffer buf;
+    memset(&buf, 0, sizeof(buf));
 
     for (;;) {
-        ssize_t received = read_request(client_fd, buffer, REQUEST_BUFFER_SIZE);
-        if (received <= 0) {
+        ssize_t header_bytes = read_headers(client_fd, &buf);
+        if (header_bytes <= 0) {
             break;
         }
+        /* copia os cabecalhos para parsear sem tocar na sobra */
+        char header_text[REQUEST_BUFFER_SIZE];
+        memcpy(header_text, buf.data + buf.start, (size_t)header_bytes);
+        header_text[header_bytes] = '\0';
+        consume(&buf, (size_t)header_bytes);
 
         struct http_request request;
-        if (http_parse_request(buffer, &request) != 0) {
+        if (http_parse_request(header_text, &request) != 0) {
             struct http_request fallback;
             memset(&fallback, 0, sizeof(fallback));
             strcpy(fallback.method, "-");
@@ -293,11 +449,31 @@ static void handle_connection(int client_fd, const char *root_dir,
             break;
         }
 
+        if (request.content_length > MAX_BODY_SIZE) {
+            long sent = send_error_page(client_fd, 413, 0, 0);
+            log_request(client_ip, &request, 413, sent);
+            break;
+        }
+
+        /* Le o corpo sempre que houver, para qualquer metodo, assim a
+           conexao continua sincronizada para a proxima requisicao. */
+        char *body = NULL;
+        size_t body_length = 0;
+        if (request.content_length > 0) {
+            body_length = (size_t)request.content_length;
+            body = read_body(client_fd, &buf, body_length);
+            if (body == NULL) {
+                break;
+            }
+        }
+
         int head_only = (strcmp(request.method, "HEAD") == 0);
         int status;
         long bytes_sent = 0;
 
-        if (strcmp(request.method, "GET") != 0 && !head_only) {
+        if (handle_api(client_fd, &request, body, body_length, &status)) {
+            bytes_sent = 0;
+        } else if (strcmp(request.method, "GET") != 0 && !head_only) {
             status = 405;
             bytes_sent = send_error_page(client_fd, status,
                                          request.keep_alive, 0);
@@ -314,19 +490,13 @@ static void handle_connection(int client_fd, const char *root_dir,
                                        request.keep_alive, head_only, &status);
             }
         }
+        free(body);
         log_request(client_ip, &request, status, bytes_sent);
 
         if (!request.keep_alive) {
             break;
         }
-        /* Requisicoes GET e HEAD nao tem corpo esperado aqui. Se vier
-           Content-Length, fechamos para nao dessincronizar o proximo
-           parse na mesma conexao. */
-        if (request.content_length > 0) {
-            break;
-        }
     }
-    free(buffer);
 }
 
 int server_run(const struct server_config *config)

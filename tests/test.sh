@@ -82,9 +82,32 @@ check "Traversal /../Makefile e bloqueado" "403" "$STATUS"
 STATUS=$(curl -s --path-as-is -o /dev/null -w '%{http_code}' "$BASE/%2e%2e/Makefile")
 check "Traversal codificado e bloqueado" "403" "$STATUS"
 
-# 8. Metodo nao suportado
+# 8. Metodo nao suportado fora da API
 STATUS=$(curl -s -X POST -o /dev/null -w '%{http_code}' "$BASE/")
-check "POST retorna 405" "405" "$STATUS"
+check "POST fora da API retorna 405" "405" "$STATUS"
+
+# 8b. API: status
+BODY=$(curl -s "$BASE/api/status")
+check_contains "GET /api/status responde ok" '"status":"ok"' "$BODY"
+
+# 8c. API: POST com corpo (echo)
+BODY=$(curl -s -X POST -H 'Content-Type: text/plain' --data 'ola rococo' "$BASE/api/echo")
+check_contains "POST /api/echo devolve o conteudo" '"conteudo":"ola rococo"' "$BODY"
+check_contains "POST /api/echo conta os bytes" '"bytes":10' "$BODY"
+
+# 8d. API: echo com aspas escapadas em JSON
+BODY=$(curl -s -X POST --data 'disse "oi"' "$BASE/api/echo")
+check_contains "POST /api/echo escapa aspas" 'disse \"oi\"' "$BODY"
+
+# 8e. API: rota desconhecida e metodo errado
+STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/nada")
+check "GET /api/nada retorna 404" "404" "$STATUS"
+STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/echo")
+check "GET /api/echo retorna 405" "405" "$STATUS"
+
+# 8f. Corpo grande demais retorna 413
+STATUS=$(head -c 70000 /dev/zero | tr '\0' 'a' | curl -s -X POST --data-binary @- -o /dev/null -w '%{http_code}' "$BASE/api/echo")
+check "POST com corpo gigante retorna 413" "413" "$STATUS"
 
 # 9. Keep-alive: duas requisicoes na mesma conexao do curl
 OUTPUT=$(curl -s -v "$BASE/" "$BASE/sobre.html" 2>&1)

@@ -158,6 +158,12 @@ int http_parse_request(const char *buffer, struct http_request *request)
                 } else if (strcasestr(value, "keep-alive") != NULL) {
                     request->keep_alive = 1;
                 }
+            } else if (strcasecmp(header, "Content-Type") == 0) {
+                snprintf(request->content_type, sizeof(request->content_type), "%s", value);
+            } else if (strcasecmp(header, "If-None-Match") == 0) {
+                snprintf(request->if_none_match, sizeof(request->if_none_match), "%s", value);
+            } else if (strcasecmp(header, "Accept-Encoding") == 0) {
+                snprintf(request->accept_encoding, sizeof(request->accept_encoding), "%s", value);
             } else if (strcasecmp(header, "Content-Length") == 0) {
                 char *endptr = NULL;
                 long parsed = strtol(value, &endptr, 10);
@@ -178,7 +184,9 @@ const char *http_status_text(int status)
     case 400: return "Bad Request";
     case 403: return "Forbidden";
     case 404: return "Not Found";
+    case 304: return "Not Modified";
     case 405: return "Method Not Allowed";
+    case 413: return "Payload Too Large";
     case 414: return "URI Too Long";
     case 500: return "Internal Server Error";
     default: return "Unknown";
