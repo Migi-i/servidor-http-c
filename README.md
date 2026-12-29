@@ -19,7 +19,8 @@ funciona por baixo dos panos.
   `Accept-Encoding: gzip`, com `Vary: Accept-Encoding`
 - Cache com `ETag` (inode, tamanho e mtime) e `If-None-Match`: se o
   arquivo nao mudou, responde 304 sem corpo
-- Um processo filho por conexao, entao clientes lentos nao travam os outros
+- Pool de 8 threads com fila limitada de 64 conexoes: clientes lentos
+  nao travam os outros e, se a fila encher, a conexao nova recebe 503
 - Log de requisicoes com data, IP, metodo, caminho, status e bytes
 - Encerramento limpo com Ctrl+C (SIGINT) ou SIGTERM
 - Metodos GET, HEAD e POST
@@ -56,7 +57,7 @@ O codigo e dividido em modulos pequenos, cada um com uma responsabilidade:
 | Arquivo | Responsabilidade |
 | --- | --- |
 | `src/main.c` | Le os argumentos de linha de comando e inicia o servidor |
-| `src/server.c` | Sockets, accept, fork por conexao, sinais, log e envio de arquivos |
+| `src/server.c` | Sockets, accept, pool de threads, sinais, log e envio de arquivos |
 | `src/http.c` | Parse da requisicao, decodificacao de URL e checagem de traversal |
 | `src/mime.c` | Tabela de extensoes para tipos MIME |
 | `www/` | Arquivos estaticos servidos, com pagina de exemplo |
@@ -65,13 +66,13 @@ O codigo e dividido em modulos pequenos, cada um com uma responsabilidade:
 Fluxo de uma requisicao:
 
 1. O processo principal escuta na porta e aceita a conexao.
-2. Um processo filho e criado para atender aquele cliente.
+2. A conexao entra na fila da pool e uma thread livre a atende.
 3. O filho le os cabecalhos, faz o parse e valida o caminho.
 4. O caminho e resolvido dentro da raiz com `realpath`, o que bloqueia
    `..` e links simbolicos para fora da pasta servida.
 5. O arquivo e enviado com cabecalhos HTTP/1.1 completos, incluindo
    `Content-Length`, `Content-Type`, `Date` e `Connection`.
-6. Se o cliente pediu keep-alive, o filho espera a proxima requisicao
+6. Se o cliente pediu keep-alive, a thread espera a proxima requisicao
    na mesma conexao, com timeout de 5 segundos.
 
 ## Testes
@@ -85,9 +86,8 @@ simples e codificado, metodo nao suportado, keep-alive, query string
 
 - Como funciona o ciclo de vida de um socket TCP: `socket`, `bind`,
   `listen`, `accept` e o cuidado com escritas parciais no `send`.
-- Por que tratar sinais importa: encerrar limpo com SIGINT, recolher
-  processos filhos com SIGCHLD para nao deixar zumbis e ignorar SIGPIPE
-  para um cliente que desconecta nao derrubar o servidor.
+- Por que tratar sinais importa: encerrar limpo com SIGINT e ignorar
+  SIGPIPE para um cliente que desconecta nao derrubar o servidor.
 - Que seguranca de caminho nao e so bloquear a string `..`: a URL precisa
   ser decodificada antes da checagem, e o caminho final precisa ser
   comparado com a raiz usando `realpath`.
@@ -98,7 +98,5 @@ simples e codificado, metodo nao suportado, keep-alive, query string
 
 ## Proximos passos
 
-- Trocar o modelo de um processo por conexao por uma pool de threads
-  ou por I/O nao bloqueante com `poll`/`epoll`
 - HTTPS com OpenSSL
 - Testes unitarios para o parser HTTP e para a resolucao de caminhos

@@ -16,7 +16,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
+#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -29,20 +29,16 @@
 
 static volatile sig_atomic_t g_stop = 0;
 
+/* Uma conexao atendida: hoje so o socket; a abstracao deixa o
+   transporte trocavel sem mexer no resto do servidor. */
+struct connection {
+    int fd;
+};
+
 static void handle_stop_signal(int signo)
 {
     (void)signo;
     g_stop = 1;
-}
-
-static void handle_child_signal(int signo)
-{
-    (void)signo;
-    int saved_errno = errno;
-    while (waitpid(-1, NULL, WNOHANG) > 0) {
-        /* recolhe filhos encerrados para nao deixar zumbis */
-    }
-    errno = saved_errno;
 }
 
 static void log_request(const char *client_ip, const struct http_request *req,
@@ -59,11 +55,11 @@ static void log_request(const char *client_ip, const struct http_request *req,
 }
 
 /* Envia todos os bytes, lidando com escritas parciais e EINTR. */
-static int send_all(int fd, const void *data, size_t length)
+static int send_all(struct connection *conn, const void *data, size_t length)
 {
     const char *p = (const char *)data;
     while (length > 0) {
-        ssize_t sent = send(fd, p, length, 0);
+        ssize_t sent = send(conn->fd, p, length, 0);
         if (sent < 0) {
             if (errno == EINTR) {
                 continue;
@@ -85,7 +81,7 @@ static void format_http_date(char *out, size_t out_size)
 }
 
 /* Envia cabecalhos de resposta. extra_header pode ser NULL. */
-static int send_headers(int fd, int status, const char *content_type,
+static int send_headers(struct connection *conn, int status, const char *content_type,
                         long content_length, int keep_alive,
                         const char *extra_header)
 {
@@ -109,11 +105,11 @@ static int send_headers(int fd, int status, const char *content_type,
     if (written < 0 || (size_t)written >= sizeof(headers)) {
         return -1;
     }
-    return send_all(fd, headers, (size_t)written);
+    return send_all(conn, headers, (size_t)written);
 }
 
 /* Pagina de erro simples, no mesmo espirito visual da pagina inicial. */
-static long send_error_page(int fd, int status, int keep_alive, int head_only)
+static long send_error_page(struct connection *conn, int status, int keep_alive, int head_only)
 {
     char body[1024];
     int body_len = snprintf(
@@ -129,12 +125,12 @@ static long send_error_page(int fd, int status, int keep_alive, int head_only)
         return 0;
     }
     const char *extra = (status == 405) ? "Allow: GET, HEAD, POST\r\n" : NULL;
-    if (send_headers(fd, status, "text/html; charset=utf-8", body_len,
+    if (send_headers(conn, status, "text/html; charset=utf-8", body_len,
                      keep_alive, extra) != 0) {
         return 0;
     }
     if (!head_only) {
-        if (send_all(fd, body, (size_t)body_len) != 0) {
+        if (send_all(conn, body, (size_t)body_len) != 0) {
             return 0;
         }
     }
@@ -232,14 +228,14 @@ static unsigned char *gzip_file(FILE *file, long size, size_t *out_length)
     return output;
 }
 
-static long send_file(int fd, const char *file_path, int keep_alive,
+static long send_file(struct connection *conn, const char *file_path, int keep_alive,
                       int head_only, const char *if_none_match,
                       const char *accept_encoding, int *status_out)
 {
     struct stat st;
     if (stat(file_path, &st) != 0 || !S_ISREG(st.st_mode)) {
         *status_out = 404;
-        return send_error_page(fd, 404, keep_alive, head_only);
+        return send_error_page(conn, 404, keep_alive, head_only);
     }
 
     const char *mime = mime_type_for_path(file_path);
@@ -262,7 +258,7 @@ static long send_file(int fd, const char *file_path, int keep_alive,
 
     if (etag_matches(if_none_match, etag)) {
         *status_out = 304;
-        if (send_headers(fd, 304, mime, 0, keep_alive, extra) != 0) {
+        if (send_headers(conn, 304, mime, 0, keep_alive, extra) != 0) {
             return 0;
         }
         return 0;
@@ -271,7 +267,7 @@ static long send_file(int fd, const char *file_path, int keep_alive,
     FILE *file = fopen(file_path, "rb");
     if (file == NULL) {
         *status_out = 404;
-        return send_error_page(fd, 404, keep_alive, head_only);
+        return send_error_page(conn, 404, keep_alive, head_only);
     }
 
     if (use_gzip) {
@@ -281,7 +277,7 @@ static long send_file(int fd, const char *file_path, int keep_alive,
         fclose(file);
         if (compressed != NULL) {
             *status_out = 200;
-            if (send_headers(fd, 200, mime, (long)compressed_length,
+            if (send_headers(conn, 200, mime, (long)compressed_length,
                              keep_alive, extra) != 0) {
                 free(compressed);
                 return 0;
@@ -290,7 +286,7 @@ static long send_file(int fd, const char *file_path, int keep_alive,
                 free(compressed);
                 return 0;
             }
-            int ok = send_all(fd, compressed, compressed_length);
+            int ok = send_all(conn, compressed, compressed_length);
             free(compressed);
             return ok == 0 ? (long)compressed_length : 0;
         }
@@ -298,7 +294,7 @@ static long send_file(int fd, const char *file_path, int keep_alive,
         file = fopen(file_path, "rb");
         if (file == NULL) {
             *status_out = 404;
-            return send_error_page(fd, 404, keep_alive, head_only);
+            return send_error_page(conn, 404, keep_alive, head_only);
         }
         snprintf(extra, sizeof(extra),
                  "ETag: %s\r\nCache-Control: public, max-age=0, must-revalidate\r\n"
@@ -306,7 +302,7 @@ static long send_file(int fd, const char *file_path, int keep_alive,
     }
 
     *status_out = 200;
-    if (send_headers(fd, 200, mime, (long)st.st_size, keep_alive,
+    if (send_headers(conn, 200, mime, (long)st.st_size, keep_alive,
                      extra) != 0) {
         fclose(file);
         return 0;
@@ -320,7 +316,7 @@ static long send_file(int fd, const char *file_path, int keep_alive,
     long total = 0;
     size_t read_bytes;
     while ((read_bytes = fread(buffer, 1, sizeof(buffer), file)) > 0) {
-        if (send_all(fd, buffer, read_bytes) != 0) {
+        if (send_all(conn, buffer, read_bytes) != 0) {
             break;
         }
         total += (long)read_bytes;
@@ -390,7 +386,7 @@ struct conn_buffer {
 /* Le ate o fim dos cabecalhos. Retorna bytes dos cabecalhos, 0 se o
    cliente fechou e -1 em erro ou cabecalho grande demais. Bytes apos
    os cabecalhos ficam no buffer como inicio do corpo. */
-static ssize_t read_headers(int fd, struct conn_buffer *buf)
+static ssize_t read_headers(struct connection *conn, struct conn_buffer *buf)
 {
     for (;;) {
         /* procura o fim dos cabecalhos no que ja foi lido */
@@ -417,7 +413,7 @@ static ssize_t read_headers(int fd, struct conn_buffer *buf)
         if (buf->length + 1 >= sizeof(buf->data)) {
             return -1;
         }
-        ssize_t received = recv(fd, buf->data + buf->length,
+        ssize_t received = recv(conn->fd, buf->data + buf->length,
                                 sizeof(buf->data) - buf->length - 1, 0);
         if (received < 0) {
             if (errno == EINTR) continue;
@@ -439,7 +435,7 @@ static void consume(struct conn_buffer *buf, size_t count)
 
 /* Le exatamente count bytes do corpo, aproveitando a sobra do buffer.
    Retorna malloc'd (com NUL extra) ou NULL em erro. */
-static char *read_body(int fd, struct conn_buffer *buf, size_t count)
+static char *read_body(struct connection *conn, struct conn_buffer *buf, size_t count)
 {
     char *body = malloc(count + 1);
     if (body == NULL) return NULL;
@@ -449,7 +445,7 @@ static char *read_body(int fd, struct conn_buffer *buf, size_t count)
     consume(buf, from_buffer);
     done = from_buffer;
     while (done < count) {
-        ssize_t received = recv(fd, body + done, count - done, 0);
+        ssize_t received = recv(conn->fd, body + done, count - done, 0);
         if (received < 0) {
             if (errno == EINTR) continue;
             free(body);
@@ -465,14 +461,14 @@ static char *read_body(int fd, struct conn_buffer *buf, size_t count)
     return body;
 }
 
-static long send_json(int fd, int status, int keep_alive, const char *json)
+static long send_json(struct connection *conn, int status, int keep_alive, const char *json)
 {
     size_t len = strlen(json);
-    if (send_headers(fd, status, "application/json; charset=utf-8",
+    if (send_headers(conn, status, "application/json; charset=utf-8",
                      (long)len, keep_alive, NULL) != 0) {
         return 0;
     }
-    if (send_all(fd, json, len) != 0) return 0;
+    if (send_all(conn, json, len) != 0) return 0;
     return (long)len;
 }
 
@@ -513,7 +509,7 @@ static char *json_escape(const char *text, size_t length)
 
 /* Rotas de API simples. Retorna 1 se o caminho e de API (resposta ja
    enviada e status preenchido), 0 se nao for. */
-static int handle_api(int fd, const struct http_request *request,
+static int handle_api(struct connection *conn, const struct http_request *request,
                       const char *body, size_t body_length, int *status_out)
 {
     if (strncmp(request->path, "/api/", 5) != 0 &&
@@ -524,23 +520,23 @@ static int handle_api(int fd, const struct http_request *request,
     if (strcmp(request->path, "/api/status") == 0) {
         if (strcmp(request->method, "GET") != 0) {
             *status_out = 405;
-            send_json(fd, 405, keep_alive, "{\"erro\":\"metodo nao permitido\"}\n");
+            send_json(conn, 405, keep_alive, "{\"erro\":\"metodo nao permitido\"}\n");
             return 1;
         }
         *status_out = 200;
-        send_json(fd, 200, keep_alive, "{\"status\":\"ok\",\"servidor\":\"servidor-http-c\"}\n");
+        send_json(conn, 200, keep_alive, "{\"status\":\"ok\",\"servidor\":\"servidor-http-c\"}\n");
         return 1;
     }
     if (strcmp(request->path, "/api/echo") == 0) {
         if (strcmp(request->method, "POST") != 0) {
             *status_out = 405;
-            send_json(fd, 405, keep_alive, "{\"erro\":\"use POST\"}\n");
+            send_json(conn, 405, keep_alive, "{\"erro\":\"use POST\"}\n");
             return 1;
         }
         char *escaped = json_escape(body != NULL ? body : "", body_length);
         if (escaped == NULL) {
             *status_out = 500;
-            send_json(fd, 500, keep_alive, "{\"erro\":\"sem memoria\"}\n");
+            send_json(conn, 500, keep_alive, "{\"erro\":\"sem memoria\"}\n");
             return 1;
         }
         size_t json_size = strlen(escaped) + 128;
@@ -548,35 +544,37 @@ static int handle_api(int fd, const struct http_request *request,
         if (json == NULL) {
             free(escaped);
             *status_out = 500;
-            send_json(fd, 500, keep_alive, "{\"erro\":\"sem memoria\"}\n");
+            send_json(conn, 500, keep_alive, "{\"erro\":\"sem memoria\"}\n");
             return 1;
         }
         snprintf(json, json_size, "{\"bytes\":%zu,\"conteudo\":\"%s\"}\n",
                  body_length, escaped);
         free(escaped);
         *status_out = 200;
-        send_json(fd, 200, keep_alive, json);
+        send_json(conn, 200, keep_alive, json);
         free(json);
         return 1;
     }
     *status_out = 404;
-    send_json(fd, 404, keep_alive, "{\"erro\":\"rota nao encontrada\"}\n");
+    send_json(conn, 404, keep_alive, "{\"erro\":\"rota nao encontrada\"}\n");
     return 1;
 }
 
 static void handle_connection(int client_fd, const char *root_dir,
                               const char *client_ip)
 {
+    struct connection conn;
+    conn.fd = client_fd;
     struct timeval timeout;
     timeout.tv_sec = KEEP_ALIVE_TIMEOUT_SEC;
     timeout.tv_usec = 0;
-    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(conn.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
     struct conn_buffer buf;
     memset(&buf, 0, sizeof(buf));
 
     for (;;) {
-        ssize_t header_bytes = read_headers(client_fd, &buf);
+        ssize_t header_bytes = read_headers(&conn, &buf);
         if (header_bytes <= 0) {
             break;
         }
@@ -593,13 +591,13 @@ static void handle_connection(int client_fd, const char *root_dir,
             strcpy(fallback.method, "-");
             strcpy(fallback.raw_target, "-");
             strcpy(fallback.version, "-");
-            long sent = send_error_page(client_fd, 400, 0, 0);
+            long sent = send_error_page(&conn, 400, 0, 0);
             log_request(client_ip, &fallback, 400, sent);
             break;
         }
 
         if (request.content_length > MAX_BODY_SIZE) {
-            long sent = send_error_page(client_fd, 413, 0, 0);
+            long sent = send_error_page(&conn, 413, 0, 0);
             log_request(client_ip, &request, 413, sent);
             break;
         }
@@ -610,7 +608,7 @@ static void handle_connection(int client_fd, const char *root_dir,
         size_t body_length = 0;
         if (request.content_length > 0) {
             body_length = (size_t)request.content_length;
-            body = read_body(client_fd, &buf, body_length);
+            body = read_body(&conn, &buf, body_length);
             if (body == NULL) {
                 break;
             }
@@ -620,11 +618,11 @@ static void handle_connection(int client_fd, const char *root_dir,
         int status;
         long bytes_sent = 0;
 
-        if (handle_api(client_fd, &request, body, body_length, &status)) {
+        if (handle_api(&conn, &request, body, body_length, &status)) {
             bytes_sent = 0;
         } else if (strcmp(request.method, "GET") != 0 && !head_only) {
             status = 405;
-            bytes_sent = send_error_page(client_fd, status,
+            bytes_sent = send_error_page(&conn, status,
                                          request.keep_alive, 0);
         } else {
             char full_path[PATH_MAX];
@@ -632,10 +630,10 @@ static void handle_connection(int client_fd, const char *root_dir,
                                         sizeof(full_path));
             if (resolved != 200) {
                 status = resolved;
-                bytes_sent = send_error_page(client_fd, status,
+                bytes_sent = send_error_page(&conn, status,
                                              request.keep_alive, head_only);
             } else {
-                bytes_sent = send_file(client_fd, full_path,
+                bytes_sent = send_file(&conn, full_path,
                                        request.keep_alive, head_only,
                                        request.if_none_match,
                                        request.accept_encoding, &status);
@@ -648,6 +646,98 @@ static void handle_connection(int client_fd, const char *root_dir,
             break;
         }
     }
+}
+
+
+/* Pool de threads: N trabalhadores fixos e uma fila limitada de
+   conexoes esperando. Se a fila encher, a conexao nova e recusada
+   na hora em vez de acumular sem limite. */
+#define WORKER_COUNT 8
+#define QUEUE_CAPACITY 64
+
+struct job {
+    int client_fd;
+    char client_ip[INET_ADDRSTRLEN];
+};
+
+struct thread_pool {
+    pthread_t workers[WORKER_COUNT];
+    struct job queue[QUEUE_CAPACITY];
+    int head;
+    int tail;
+    int count;
+    int shutting_down;
+    pthread_mutex_t mutex;
+    pthread_cond_t has_job;
+    const char *root_dir;
+};
+
+static void *worker_main(void *arg)
+{
+    struct thread_pool *pool = arg;
+    for (;;) {
+        pthread_mutex_lock(&pool->mutex);
+        while (pool->count == 0 && !pool->shutting_down) {
+            pthread_cond_wait(&pool->has_job, &pool->mutex);
+        }
+        if (pool->count == 0 && pool->shutting_down) {
+            pthread_mutex_unlock(&pool->mutex);
+            return NULL;
+        }
+        struct job job = pool->queue[pool->head];
+        pool->head = (pool->head + 1) % QUEUE_CAPACITY;
+        pool->count--;
+        pthread_mutex_unlock(&pool->mutex);
+
+        handle_connection(job.client_fd, pool->root_dir, job.client_ip);
+        close(job.client_fd);
+    }
+}
+
+static int pool_init(struct thread_pool *pool, const char *root_dir)
+{
+    memset(pool, 0, sizeof(*pool));
+    pool->root_dir = root_dir;
+    pthread_mutex_init(&pool->mutex, NULL);
+    pthread_cond_init(&pool->has_job, NULL);
+    for (int i = 0; i < WORKER_COUNT; i++) {
+        if (pthread_create(&pool->workers[i], NULL, worker_main, pool) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Retorna 0 se enfileirou, -1 se a fila estava cheia. */
+static int pool_submit(struct thread_pool *pool, int client_fd,
+                       const char *client_ip)
+{
+    pthread_mutex_lock(&pool->mutex);
+    if (pool->count >= QUEUE_CAPACITY) {
+        pthread_mutex_unlock(&pool->mutex);
+        return -1;
+    }
+    struct job *job = &pool->queue[pool->tail];
+    job->client_fd = client_fd;
+    snprintf(job->client_ip, sizeof(job->client_ip), "%s", client_ip);
+    pool->tail = (pool->tail + 1) % QUEUE_CAPACITY;
+    pool->count++;
+    pthread_cond_signal(&pool->has_job);
+    pthread_mutex_unlock(&pool->mutex);
+    return 0;
+}
+
+static void pool_shutdown(struct thread_pool *pool)
+{
+    pthread_mutex_lock(&pool->mutex);
+    pool->shutting_down = 1;
+    pthread_cond_broadcast(&pool->has_job);
+    pthread_mutex_unlock(&pool->mutex);
+    for (int i = 0; i < WORKER_COUNT; i++) {
+        pthread_join(pool->workers[i], NULL);
+    }
+    pthread_mutex_destroy(&pool->mutex);
+    pthread_cond_destroy(&pool->has_job);
 }
 
 int server_run(const struct server_config *config)
@@ -665,13 +755,6 @@ int server_run(const struct server_config *config)
     sigemptyset(&stop_action.sa_mask);
     sigaction(SIGINT, &stop_action, NULL);
     sigaction(SIGTERM, &stop_action, NULL);
-
-    struct sigaction child_action;
-    memset(&child_action, 0, sizeof(child_action));
-    child_action.sa_handler = handle_child_signal;
-    sigemptyset(&child_action.sa_mask);
-    child_action.sa_flags = SA_RESTART | SA_NOCLDSTOP;
-    sigaction(SIGCHLD, &child_action, NULL);
 
     signal(SIGPIPE, SIG_IGN);
 
@@ -697,6 +780,13 @@ int server_run(const struct server_config *config)
     }
     if (listen(server_fd, BACKLOG) != 0) {
         perror("listen");
+        close(server_fd);
+        return 1;
+    }
+
+    struct thread_pool pool;
+    if (pool_init(&pool, config->root_dir) != 0) {
+        fprintf(stderr, "Erro: nao foi possivel criar as threads.\n");
         close(server_fd);
         return 1;
     }
@@ -742,23 +832,17 @@ int server_run(const struct server_config *config)
         inet_ntop(AF_INET, &client_address.sin_addr, client_ip,
                   sizeof(client_ip));
 
-        pid_t pid = fork();
-        if (pid == 0) {
-            /* Processo filho: atende esta conexao e encerra. */
-            close(server_fd);
-            signal(SIGINT, SIG_DFL);
-            signal(SIGTERM, SIG_DFL);
-            handle_connection(client_fd, config->root_dir, client_ip);
+        if (pool_submit(&pool, client_fd, client_ip) != 0) {
+            /* fila cheia: recusa rapido com 503 */
+            struct connection conn;
+            conn.fd = client_fd;
+            send_error_page(&conn, 503, 0, 0);
             close(client_fd);
-            _exit(0);
-        }
-        close(client_fd);
-        if (pid < 0) {
-            perror("fork");
         }
     }
 
     printf("\nEncerrando servidor...\n");
     close(server_fd);
+    pool_shutdown(&pool);
     return 0;
 }

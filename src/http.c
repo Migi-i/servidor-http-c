@@ -188,6 +188,7 @@ const char *http_status_text(int status)
     case 405: return "Method Not Allowed";
     case 413: return "Payload Too Large";
     case 414: return "URI Too Long";
+    case 503: return "Service Unavailable";
     case 500: return "Internal Server Error";
     default: return "Unknown";
     }

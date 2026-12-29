@@ -135,6 +135,18 @@ check_contains "Keep-alive reutiliza a conexao" "Re-using existing connection" "
 STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/style.css?v=2")
 check "Query string e ignorada no caminho" "200" "$STATUS"
 
+# 11. Concorrencia: 20 requisicoes em paralelo, todas 200
+rm -f /tmp/paralelo.txt
+PIDS=""
+for _ in $(seq 1 20); do
+  ( curl -s -o /dev/null -w '%{http_code}\n' "$BASE/" >> /tmp/paralelo.txt ) &
+  PIDS="$PIDS $!"
+done
+wait $PIDS
+PARALLEL_OK=$(grep -c '^200$' /tmp/paralelo.txt || true)
+rm -f /tmp/paralelo.txt
+check "20 requisicoes em paralelo retornam 200" "20" "$PARALLEL_OK"
+
 echo
 if [ "$FAILURES" -eq 0 ]; then
   echo "Todos os testes passaram."
