@@ -73,6 +73,7 @@ O codigo e dividido em modulos pequenos, cada um com uma responsabilidade:
 | `src/mime.c` | Tabela de extensoes para tipos MIME |
 | `www/` | Arquivos estaticos servidos, com pagina de exemplo |
 | `tests/test.sh` | Testes de integracao usando curl |
+| `tests/unit.c` | Testes unitarios do parser, caminhos e MIME |
 
 Fluxo de uma requisicao:
 
@@ -88,10 +89,17 @@ Fluxo de uma requisicao:
 
 ## Testes
 
-`make test` compila o servidor, sobe uma instancia em uma porta de teste
-e valida com curl: pagina inicial, tipos MIME, HEAD, 404, path traversal
-simples e codificado, metodo nao suportado, keep-alive, query string
- e a API (`/api/status`, `/api/echo` com corpo, escape JSON e 413).
+`make test` roda os dois conjuntos:
+
+- Unitarios (`tests/unit.c`, ou `make test-unit`): parser HTTP,
+  decodificacao de caminhos, checagem de traversal, textos de status
+  e tabela MIME, chamando as funcoes direto, sem rede.
+- Integracao (`tests/test.sh`): sobe o servidor numa porta de teste e
+  valida com curl pagina inicial, tipos MIME, HEAD, 404, path traversal
+  simples e codificado, metodo nao suportado, keep-alive, query string,
+  a API (`/api/status`, `/api/echo` com corpo, escape JSON e 413),
+  ETag/304, gzip, 20 requisicoes em paralelo e HTTPS com certificado
+  autoassinado gerado na hora.
 
 ## O que eu aprendi
 
@@ -109,4 +117,7 @@ simples e codificado, metodo nao suportado, keep-alive, query string
 
 ## Proximos passos
 
-- Testes unitarios para o parser HTTP e para a resolucao de caminhos
+A lista original foi concluida: POST com API, ETag/304, gzip, pool de
+threads, HTTPS e testes unitarios. Ideias futuras: HTTP/2, range
+requests e log em arquivo com rotacao.
+
