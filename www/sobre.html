@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sobre - Servidor HTTP em C</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="card">
+    <p class="tag">Sobre</p>
+    <h1>Como funciona</h1>
+    <p>
+      O servidor escuta em uma porta TCP, aceita conexoes e cria um
+      processo filho para cada cliente. Cada filho le a requisicao,
+      resolve o caminho dentro da pasta www com protecao contra
+      path traversal e responde com o arquivo, o tipo MIME correto
+      e suporte a keep-alive.
+    </p>
+    <p><a href="/">Voltar para a pagina inicial</a></p>
+  </main>
+</body>
+</html>
