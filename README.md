@@ -23,6 +23,8 @@ funciona por baixo dos panos.
   nao travam os outros e, se a fila encher, a conexao nova recebe 503
 - Log de requisicoes com data, IP, metodo, caminho, status e bytes
 - Encerramento limpo com Ctrl+C (SIGINT) ou SIGTERM
+- HTTPS opcional com OpenSSL (TLS 1.2 ou mais novo): basta passar
+  `--tls-cert` e `--tls-key` com arquivos PEM
 - Metodos GET, HEAD e POST
 - Rota de API simples: `GET /api/status` e `POST /api/echo`, que le o
   corpo da requisicao (ate 64 KiB, acima disso responde 413) e devolve
@@ -30,7 +32,7 @@ funciona por baixo dos panos.
 
 ## Como rodar
 
-Requisitos: Linux ou macOS, `gcc` (ou `clang`), `make`, zlib (`zlib1g-dev`
+Requisitos: Linux ou macOS, `gcc` (ou `clang`), `make`, zlib e OpenSSL (`zlib1g-dev` e `libssl-dev`
 no Debian/Ubuntu) e `curl` para os testes.
 
 ```bash
@@ -49,6 +51,15 @@ Porta e pasta diferentes:
 
 Depois abra `http://localhost:8080/` no navegador. Para encerrar,
 pressione Ctrl+C no terminal.
+
+HTTPS com certificado autoassinado de teste:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout chave.pem -out cert.pem -subj "/CN=localhost"
+./build/servidor --port 8443 --root www --tls-cert cert.pem --tls-key chave.pem
+# abra https://localhost:8443/ (o navegador avisa do certificado caseiro)
+```
 
 ## Arquitetura
 
@@ -98,5 +109,4 @@ simples e codificado, metodo nao suportado, keep-alive, query string
 
 ## Proximos passos
 
-- HTTPS com OpenSSL
 - Testes unitarios para o parser HTTP e para a resolucao de caminhos

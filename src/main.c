@@ -6,9 +6,11 @@
 
 static void print_usage(const char *program)
 {
-    printf("Uso: %s [--port PORTA] [--root PASTA]\n", program);
+    printf("Uso: %s [--port PORTA] [--root PASTA] [--tls-cert CERT --tls-key CHAVE]\n", program);
     printf("  --port PORTA   Porta TCP (padrao: 8080)\n");
     printf("  --root PASTA   Pasta com os arquivos estaticos (padrao: www)\n");
+    printf("  --tls-cert ARQ Certificado PEM para HTTPS (exige --tls-key)\n");
+    printf("  --tls-key ARQ  Chave privada PEM para HTTPS\n");
     printf("  --help         Mostra esta ajuda\n");
 }
 
@@ -17,6 +19,8 @@ int main(int argc, char *argv[])
     struct server_config config;
     config.port = 8080;
     config.root_dir = "www";
+    config.tls_cert = NULL;
+    config.tls_key = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -34,6 +38,10 @@ int main(int argc, char *argv[])
             config.port = (int)port;
         } else if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) {
             config.root_dir = argv[++i];
+        } else if (strcmp(argv[i], "--tls-cert") == 0 && i + 1 < argc) {
+            config.tls_cert = argv[++i];
+        } else if (strcmp(argv[i], "--tls-key") == 0 && i + 1 < argc) {
+            config.tls_key = argv[++i];
         } else {
             fprintf(stderr, "Erro: argumento desconhecido '%s'.\n", argv[i]);
             print_usage(argv[0]);
@@ -41,5 +49,9 @@ int main(int argc, char *argv[])
         }
     }
 
+    if ((config.tls_cert == NULL) != (config.tls_key == NULL)) {
+        fprintf(stderr, "Erro: --tls-cert e --tls-key andam juntos.\n");
+        return 1;
+    }
     return server_run(&config);
 }

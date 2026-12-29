@@ -20,6 +20,8 @@
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 
 #define BACKLOG 128
 #define REQUEST_BUFFER_SIZE 16384
@@ -33,7 +35,27 @@ static volatile sig_atomic_t g_stop = 0;
    transporte trocavel sem mexer no resto do servidor. */
 struct connection {
     int fd;
+    SSL *ssl; /* NULL em HTTP puro */
 };
+
+static ssize_t conn_recv(struct connection *conn, void *data, size_t length)
+{
+    if (conn->ssl != NULL) {
+        int received = SSL_read(conn->ssl, data, (int)length);
+        return received > 0 ? received : (received == 0 ? 0 : -1);
+    }
+    return recv(conn->fd, data, length, 0);
+}
+
+static ssize_t conn_send(struct connection *conn, const void *data,
+                         size_t length)
+{
+    if (conn->ssl != NULL) {
+        int sent = SSL_write(conn->ssl, data, (int)length);
+        return sent > 0 ? sent : -1;
+    }
+    return send(conn->fd, data, length, 0);
+}
 
 static void handle_stop_signal(int signo)
 {
@@ -59,7 +81,7 @@ static int send_all(struct connection *conn, const void *data, size_t length)
 {
     const char *p = (const char *)data;
     while (length > 0) {
-        ssize_t sent = send(conn->fd, p, length, 0);
+        ssize_t sent = conn_send(conn, p, length);
         if (sent < 0) {
             if (errno == EINTR) {
                 continue;
@@ -413,8 +435,8 @@ static ssize_t read_headers(struct connection *conn, struct conn_buffer *buf)
         if (buf->length + 1 >= sizeof(buf->data)) {
             return -1;
         }
-        ssize_t received = recv(conn->fd, buf->data + buf->length,
-                                sizeof(buf->data) - buf->length - 1, 0);
+        ssize_t received = conn_recv(conn, buf->data + buf->length,
+                                sizeof(buf->data) - buf->length - 1);
         if (received < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -445,7 +467,7 @@ static char *read_body(struct connection *conn, struct conn_buffer *buf, size_t 
     consume(buf, from_buffer);
     done = from_buffer;
     while (done < count) {
-        ssize_t received = recv(conn->fd, body + done, count - done, 0);
+        ssize_t received = conn_recv(conn, body + done, count - done);
         if (received < 0) {
             if (errno == EINTR) continue;
             free(body);
@@ -561,10 +583,20 @@ static int handle_api(struct connection *conn, const struct http_request *reques
 }
 
 static void handle_connection(int client_fd, const char *root_dir,
-                              const char *client_ip)
+                              const char *client_ip, SSL_CTX *ssl_ctx)
 {
     struct connection conn;
     conn.fd = client_fd;
+    conn.ssl = NULL;
+    if (ssl_ctx != NULL) {
+        conn.ssl = SSL_new(ssl_ctx);
+        if (conn.ssl == NULL) return;
+        SSL_set_fd(conn.ssl, client_fd);
+        if (SSL_accept(conn.ssl) != 1) {
+            SSL_free(conn.ssl);
+            return;
+        }
+    }
     struct timeval timeout;
     timeout.tv_sec = KEEP_ALIVE_TIMEOUT_SEC;
     timeout.tv_usec = 0;
@@ -646,6 +678,10 @@ static void handle_connection(int client_fd, const char *root_dir,
             break;
         }
     }
+    if (conn.ssl != NULL) {
+        SSL_shutdown(conn.ssl);
+        SSL_free(conn.ssl);
+    }
 }
 
 
@@ -670,6 +706,7 @@ struct thread_pool {
     pthread_mutex_t mutex;
     pthread_cond_t has_job;
     const char *root_dir;
+    SSL_CTX *ssl_ctx;
 };
 
 static void *worker_main(void *arg)
@@ -689,15 +726,18 @@ static void *worker_main(void *arg)
         pool->count--;
         pthread_mutex_unlock(&pool->mutex);
 
-        handle_connection(job.client_fd, pool->root_dir, job.client_ip);
+        handle_connection(job.client_fd, pool->root_dir, job.client_ip,
+                          pool->ssl_ctx);
         close(job.client_fd);
     }
 }
 
-static int pool_init(struct thread_pool *pool, const char *root_dir)
+static int pool_init(struct thread_pool *pool, const char *root_dir,
+                     SSL_CTX *ssl_ctx)
 {
     memset(pool, 0, sizeof(*pool));
     pool->root_dir = root_dir;
+    pool->ssl_ctx = ssl_ctx;
     pthread_mutex_init(&pool->mutex, NULL);
     pthread_cond_init(&pool->has_job, NULL);
     for (int i = 0; i < WORKER_COUNT; i++) {
@@ -784,15 +824,35 @@ int server_run(const struct server_config *config)
         return 1;
     }
 
+    SSL_CTX *ssl_ctx = NULL;
+    if (config->tls_cert != NULL) {
+        ssl_ctx = SSL_CTX_new(TLS_server_method());
+        if (ssl_ctx == NULL ||
+            SSL_CTX_use_certificate_file(ssl_ctx, config->tls_cert,
+                                         SSL_FILETYPE_PEM) != 1 ||
+            SSL_CTX_use_PrivateKey_file(ssl_ctx, config->tls_key,
+                                        SSL_FILETYPE_PEM) != 1 ||
+            SSL_CTX_check_private_key(ssl_ctx) != 1) {
+            fprintf(stderr, "Erro: nao foi possivel carregar certificado/chave TLS.\n");
+            ERR_print_errors_fp(stderr);
+            if (ssl_ctx != NULL) SSL_CTX_free(ssl_ctx);
+            close(server_fd);
+            return 1;
+        }
+        SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION);
+    }
+
     struct thread_pool pool;
-    if (pool_init(&pool, config->root_dir) != 0) {
+    if (pool_init(&pool, config->root_dir, ssl_ctx) != 0) {
         fprintf(stderr, "Erro: nao foi possivel criar as threads.\n");
         close(server_fd);
         return 1;
     }
 
-    printf("Servidor HTTP ouvindo em http://localhost:%d/ (raiz: %s)\n",
-           config->port, config->root_dir);
+    printf("Servidor %s ouvindo em %s://localhost:%d/ (raiz: %s)\n",
+           ssl_ctx != NULL ? "HTTPS" : "HTTP",
+           ssl_ctx != NULL ? "https" : "http", config->port,
+           config->root_dir);
     printf("Pressione Ctrl+C para encerrar.\n");
     fflush(stdout);
 
@@ -834,9 +894,12 @@ int server_run(const struct server_config *config)
 
         if (pool_submit(&pool, client_fd, client_ip) != 0) {
             /* fila cheia: recusa rapido com 503 */
-            struct connection conn;
-            conn.fd = client_fd;
-            send_error_page(&conn, 503, 0, 0);
+            if (ssl_ctx == NULL) {
+                struct connection conn;
+                conn.fd = client_fd;
+                conn.ssl = NULL;
+                send_error_page(&conn, 503, 0, 0);
+            }
             close(client_fd);
         }
     }
@@ -844,5 +907,6 @@ int server_run(const struct server_config *config)
     printf("\nEncerrando servidor...\n");
     close(server_fd);
     pool_shutdown(&pool);
+    if (ssl_ctx != NULL) SSL_CTX_free(ssl_ctx);
     return 0;
 }

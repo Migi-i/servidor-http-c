@@ -147,6 +147,31 @@ PARALLEL_OK=$(grep -c '^200$' /tmp/paralelo.txt || true)
 rm -f /tmp/paralelo.txt
 check "20 requisicoes em paralelo retornam 200" "20" "$PARALLEL_OK"
 
+# 12. HTTPS com certificado autoassinado gerado na hora
+if command -v openssl >/dev/null 2>&1; then
+  TLS_DIR=$(mktemp -d)
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$TLS_DIR/chave.pem" -out "$TLS_DIR/cert.pem" \
+    -subj "/CN=localhost" >/dev/null 2>&1
+  TLS_PORT=$((PORT + 1))
+  ./build/servidor --port "$TLS_PORT" --root www \
+    --tls-cert "$TLS_DIR/cert.pem" --tls-key "$TLS_DIR/chave.pem" \
+    >>"$LOG_FILE" 2>&1 &
+  TLS_PID=$!
+  for _ in $(seq 1 50); do
+    if curl -sk -o /dev/null "https://127.0.0.1:${TLS_PORT}/"; then break; fi
+    sleep 0.1
+  done
+  STATUS=$(curl -sk -o /tmp/corpo-tls.html -w '%{http_code}' "https://127.0.0.1:${TLS_PORT}/")
+  check "HTTPS GET / retorna 200" "200" "$STATUS"
+  check_contains "HTTPS serve o index.html" "Servidor HTTP/1.1 em C" "$(cat /tmp/corpo-tls.html)"
+  BODY=$(curl -sk -X POST --data 'segredo' "https://127.0.0.1:${TLS_PORT}/api/echo")
+  check_contains "HTTPS POST /api/echo funciona" '"conteudo":"segredo"' "$BODY"
+  kill "$TLS_PID" 2>/dev/null
+  wait "$TLS_PID" 2>/dev/null
+  rm -rf "$TLS_DIR"
+fi
+
 echo
 if [ "$FAILURES" -eq 0 ]; then
   echo "Todos os testes passaram."
