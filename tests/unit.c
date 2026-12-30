@@ -212,6 +212,33 @@ static void test_framing(void)
     CHECK("URI longa retorna código de URI longa",
           http_parse_request(long_request, &req) ==
               HTTP_PARSE_URI_TOO_LONG);
+    /* Limites de cabeçalho têm código próprio (vira 431 no
+       servidor), diferente de requisição inválida (400). */
+    char big_value[1200];
+    memset(big_value, 'a', sizeof(big_value) - 1);
+    big_value[sizeof(big_value) - 1] = '\0';
+    snprintf(long_request, sizeof(long_request),
+             "GET / HTTP/1.1\r\nX-Grande: %s\r\n\r\n", big_value);
+    CHECK("valor de cabeçalho gigante retorna código de cabeçalho grande",
+          http_parse_request(long_request, &req) ==
+              HTTP_PARSE_HEADERS_TOO_LARGE);
+    char medium_value[600];
+    memset(medium_value, 'b', sizeof(medium_value) - 1);
+    medium_value[sizeof(medium_value) - 1] = '\0';
+    snprintf(long_request, sizeof(long_request),
+             "GET / HTTP/1.1\r\nAccept-Encoding: %s\r\n\r\n", medium_value);
+    CHECK("Accept-Encoding gigante retorna código de cabeçalho grande",
+          http_parse_request(long_request, &req) ==
+              HTTP_PARSE_HEADERS_TOO_LARGE);
+    char many_headers[4096];
+    strcpy(many_headers, "GET / HTTP/1.1\r\n");
+    for (int i = 0; i < 101; i++) {
+        strcat(many_headers, "X-A: 1\r\n");
+    }
+    strcat(many_headers, "\r\n");
+    CHECK("cabeçalhos demais retorna código de cabeçalho grande",
+          http_parse_request(many_headers, &req) ==
+              HTTP_PARSE_HEADERS_TOO_LARGE);
     char out[256];
     CHECK("controle codificado no caminho rejeitado",
           http_decode_path("/%0aetc", out, sizeof(out)) != 0);

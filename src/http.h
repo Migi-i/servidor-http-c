@@ -14,6 +14,7 @@
 #define HTTP_PARSE_INVALID (-1)
 #define HTTP_PARSE_URI_TOO_LONG (-2)
 #define HTTP_PARSE_VERSION_NOT_SUPPORTED (-3)
+#define HTTP_PARSE_HEADERS_TOO_LARGE (-4)
 
 struct http_request {
     char method[HTTP_MAX_METHOD];

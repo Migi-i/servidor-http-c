@@ -107,6 +107,64 @@ static ssize_t conn_send(struct connection *conn, const void *data,
     return send(conn->fd, data, length, 0);
 }
 
+/* Handshake TLS com prazo absoluto: o socket fica não bloqueante e
+   o SSL_accept é retomado com select pelo tempo que resta até o
+   deadline. Com timeout por leitura (SO_RCVTIMEO), um cliente
+   pingando um byte por vez renovava a espera a cada byte e segurava
+   a thread além do prazo; aqui o relógio não reinicia. Ao terminar
+   (sucesso ou falha), o socket volta a ser bloqueante, como o resto
+   do atendimento espera. Retorna 0 em sucesso, -1 em falha/timeout. */
+static int tls_accept(struct connection *conn, double timeout_sec)
+{
+    int flags = fcntl(conn->fd, F_GETFL, 0);
+    if (flags < 0 ||
+        fcntl(conn->fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return -1;
+    }
+    double deadline = monotonic_now() + timeout_sec;
+    int result = -1;
+    for (;;) {
+        int accepted = SSL_accept(conn->ssl);
+        if (accepted == 1) {
+            result = 0;
+            break;
+        }
+        int error = SSL_get_error(conn->ssl, accepted);
+        if (error != SSL_ERROR_WANT_READ &&
+            error != SSL_ERROR_WANT_WRITE) {
+            break;
+        }
+        double wait = deadline - monotonic_now();
+        if (wait <= 0) {
+            break;
+        }
+        fd_set read_fds, write_fds;
+        FD_ZERO(&read_fds);
+        FD_ZERO(&write_fds);
+        if (error == SSL_ERROR_WANT_READ) {
+            FD_SET(conn->fd, &read_fds);
+        } else {
+            FD_SET(conn->fd, &write_fds);
+        }
+        struct timeval tv;
+        tv.tv_sec = (time_t)wait;
+        tv.tv_usec = (suseconds_t)((wait - (double)tv.tv_sec) * 1e6);
+        if (tv.tv_sec == 0 && tv.tv_usec == 0) tv.tv_usec = 1000;
+        int ready = select(conn->fd + 1, &read_fds, &write_fds, NULL, &tv);
+        if (ready < 0) {
+            if (errno == EINTR && !g_stop) {
+                continue;
+            }
+            break;
+        }
+        if (ready == 0) {
+            break; /* deadline absoluto vencido */
+        }
+    }
+    fcntl(conn->fd, F_SETFL, flags);
+    return result;
+}
+
 static void handle_stop_signal(int signo)
 {
     (void)signo;
@@ -843,14 +901,15 @@ static void handle_connection(int client_fd, const char *root_dir,
     struct connection conn;
     conn.fd = client_fd;
     conn.ssl = NULL;
-    /* O timeout entra antes do handshake: cliente que conecta e não
-       fala TLS não prende a thread nem trava o encerramento. */
+    /* O handshake tem prazo absoluto (tls_accept): cliente que
+       conecta e não fala TLS, ou pinga um byte por vez, não prende
+       a thread nem trava o encerramento. */
     set_socket_timeouts(client_fd, HANDSHAKE_TIMEOUT_SEC, SEND_TIMEOUT_SEC);
     if (ssl_ctx != NULL) {
         conn.ssl = SSL_new(ssl_ctx);
         if (conn.ssl == NULL) return;
         if (SSL_set_fd(conn.ssl, client_fd) != 1 ||
-            SSL_accept(conn.ssl) != 1) {
+            tls_accept(&conn, HANDSHAKE_TIMEOUT_SEC) != 0) {
             SSL_free(conn.ssl);
             return;
         }
@@ -893,6 +952,7 @@ static void handle_connection(int client_fd, const char *root_dir,
             int status = 400;
             if (parsed == HTTP_PARSE_URI_TOO_LONG) status = 414;
             if (parsed == HTTP_PARSE_VERSION_NOT_SUPPORTED) status = 505;
+            if (parsed == HTTP_PARSE_HEADERS_TOO_LARGE) status = 431;
             struct http_request fallback;
             memset(&fallback, 0, sizeof(fallback));
             strcpy(fallback.method, "-");
@@ -1201,7 +1261,7 @@ static void reject_busy(int client_fd, SSL_CTX *ssl_ctx)
             return;
         }
         if (SSL_set_fd(conn.ssl, client_fd) != 1 ||
-            SSL_accept(conn.ssl) != 1) {
+            tls_accept(&conn, REJECT_TIMEOUT_SEC) != 0) {
             SSL_free(conn.ssl);
             close(client_fd);
             return;

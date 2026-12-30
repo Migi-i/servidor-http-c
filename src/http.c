@@ -291,7 +291,7 @@ int http_parse_request(const char *buffer, struct http_request *request)
             break; /* linha vazia: fim dos cabeçalhos */
         }
         if (++header_count > 100) {
-            return HTTP_PARSE_INVALID;
+            return HTTP_PARSE_HEADERS_TOO_LARGE;
         }
         if (line[0] == ' ' || line[0] == '\t') {
             return HTTP_PARSE_INVALID; /* obs-fold não é aceito */
@@ -328,7 +328,7 @@ int http_parse_request(const char *buffer, struct http_request *request)
         char value[1024];
         size_t value_len = (size_t)(value_end - value_start);
         if (value_len >= sizeof(value)) {
-            return HTTP_PARSE_INVALID;
+            return HTTP_PARSE_HEADERS_TOO_LARGE;
         }
         memcpy(value, value_start, value_len);
         value[value_len] = '\0';
@@ -360,17 +360,17 @@ int http_parse_request(const char *buffer, struct http_request *request)
         } else if (strcasecmp(name, "Content-Type") == 0) {
             if (copy_value(request->content_type,
                            sizeof(request->content_type), value) != 0) {
-                return HTTP_PARSE_INVALID;
+                return HTTP_PARSE_HEADERS_TOO_LARGE;
             }
         } else if (strcasecmp(name, "If-None-Match") == 0) {
             if (append_value(request->if_none_match,
                              sizeof(request->if_none_match), value) != 0) {
-                return HTTP_PARSE_INVALID;
+                return HTTP_PARSE_HEADERS_TOO_LARGE;
             }
         } else if (strcasecmp(name, "Accept-Encoding") == 0) {
             if (append_value(request->accept_encoding,
                              sizeof(request->accept_encoding), value) != 0) {
-                return HTTP_PARSE_INVALID;
+                return HTTP_PARSE_HEADERS_TOO_LARGE;
             }
         }
         line = end + 2;

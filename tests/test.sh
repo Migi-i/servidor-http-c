@@ -244,6 +244,16 @@ STATUS=$(raw_status $'POST /api/echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\nC
 check "Chunked com Content-Length retorna 400" "400" "$STATUS"
 STATUS=$(raw_status $'POST /api/echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n')
 check "Chunked sem Content-Length retorna 501" "501" "$STATUS"
+# Limite de cabeçalho é 431, não 400: valor gigante (mas bloco
+# inteiro abaixo do teto de leitura) e cabeçalhos demais.
+BIG_VALUE=$(printf 'a%.0s' $(seq 1 1100))
+STATUS=$(raw_status "GET / HTTP/1.1"$'\r\n'"X-Grande: $BIG_VALUE"$'\r\n\r\n')
+check "Valor de cabeçalho gigante retorna 431" "431" "$STATUS"
+MANY_HEADERS="GET / HTTP/1.1"
+for _ in $(seq 1 101); do MANY_HEADERS+=$'\r\n'"X-A: 1"; done
+MANY_HEADERS+=$'\r\n\r\n'
+STATUS=$(raw_status "$MANY_HEADERS")
+check "Cabeçalhos demais retorna 431" "431" "$STATUS"
 
 # Log sanitizado: aspas no alvo viram \x22, sem forjar a linha.
 curl -s --path-as-is -o /dev/null "$BASE/a\"b" || true
@@ -307,6 +317,39 @@ if command -v openssl >/dev/null 2>&1; then
   check_contains "HTTPS POST /api/echo funciona" '"conteudo":"segredo"' "$BODY"
   HEADERS=$(curl -sk -D - -o /dev/null "https://127.0.0.1:${TLS_PORT}/")
   check_contains "HTTPS traz Strict-Transport-Security" "Strict-Transport-Security:" "$HEADERS"
+
+  # Handshake com prazo absoluto: pingar um byte por vez num
+  # registro TLS incompleto não renova a espera; o servidor fecha
+  # perto dos 5 s do prazo, mesmo recebendo bytes o tempo todo.
+  TRICKLE=$(python3 - "$TLS_PORT" <<'PYEOF'
+import socket, sys, time
+sock = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+sock.settimeout(0.2)
+start = time.monotonic()
+# Cabeçalho de registro TLS anunciando 512 bytes que nunca chegam.
+sock.sendall(b"\x16\x03\x01\x02\x00")
+closed_at = None
+while time.monotonic() - start < 9:
+    try:
+        sock.sendall(b"\x00")
+    except OSError:
+        closed_at = time.monotonic() - start
+        break
+    try:
+        if sock.recv(4096) == b"":
+            closed_at = time.monotonic() - start
+            break
+    except socket.timeout:
+        pass
+    except OSError:
+        closed_at = time.monotonic() - start
+        break
+    time.sleep(0.5)
+print("fechou-no-prazo" if closed_at is not None and 3.5 < closed_at < 7.5
+      else "nao-fechou-no-prazo")
+PYEOF
+)
+  check "Handshake TLS pingando bytes fecha no prazo absoluto" "fechou-no-prazo" "$TRICKLE"
 
   # Cadeia de certificados: folha + intermediária no mesmo PEM, com
   # verificação de verdade contra a raiz (sem a intermediária, o
