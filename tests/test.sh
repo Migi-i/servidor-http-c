@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Testes de integracao: sobe o servidor, faz requisicoes com curl
-# e valida status, conteudo, MIME, traversal e keep-alive.
+# Testes de integração: sobe o servidor, faz requisições com curl
+# (e algumas cruas, via python3) e valida status, conteúdo, MIME,
+# traversal, framing, keep-alive e encerramento.
 set -u
 
 cd "$(dirname "$0")/.."
@@ -14,13 +15,14 @@ FAILURES=0
 SERVER_PID=$!
 
 cleanup() {
+  rm -f www/.env.teste www/atalho-teste.txt
   kill "$SERVER_PID" 2>/dev/null
   wait "$SERVER_PID" 2>/dev/null
   rm -f "$LOG_FILE"
 }
 trap cleanup EXIT
 
-# Espera o servidor aceitar conexoes.
+# Espera o servidor aceitar conexões.
 for _ in $(seq 1 50); do
   if curl -s -o /dev/null "$BASE/"; then
     break
@@ -47,7 +49,7 @@ check_contains() {
   if printf '%s' "$haystack" | grep -qF "$needle"; then
     echo "ok   - $name"
   else
-    echo "FALHA - $name (nao encontrou: $needle)"
+    echo "FALHA - $name (não encontrou: $needle)"
     FAILURES=$((FAILURES + 1))
   fi
 }
@@ -82,7 +84,7 @@ check "Traversal /../Makefile e bloqueado" "403" "$STATUS"
 STATUS=$(curl -s --path-as-is -o /dev/null -w '%{http_code}' "$BASE/%2e%2e/Makefile")
 check "Traversal codificado e bloqueado" "403" "$STATUS"
 
-# 8. Metodo nao suportado fora da API
+# 8. Método não suportado fora da API
 STATUS=$(curl -s -X POST -o /dev/null -w '%{http_code}' "$BASE/")
 check "POST fora da API retorna 405" "405" "$STATUS"
 
@@ -99,7 +101,7 @@ check_contains "POST /api/echo conta os bytes" '"bytes":10' "$BODY"
 BODY=$(curl -s -X POST --data 'disse "oi"' "$BASE/api/echo")
 check_contains "POST /api/echo escapa aspas" 'disse \"oi\"' "$BODY"
 
-# 8e. API: rota desconhecida e metodo errado
+# 8e. API: rota desconhecida e método errado
 STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/nada")
 check "GET /api/nada retorna 404" "404" "$STATUS"
 STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/echo")
@@ -125,17 +127,17 @@ check_contains "Accept-Encoding gzip recebe Content-Encoding" "Content-Encoding:
 check "Corpo gzip descomprime igual ao original" "$(cat www/style.css)" "$(gzip -dc /tmp/corpo.gz)"
 HEADERS=$(curl -s -D - -o /dev/null "$BASE/style.css")
 case "$HEADERS" in *"Content-Encoding"*) GZIP_SEM_PEDIR="sim";; *) GZIP_SEM_PEDIR="nao";; esac
-check "Sem Accept-Encoding nao comprime" "nao" "$GZIP_SEM_PEDIR"
+check "Sem Accept-Encoding não comprime" "nao" "$GZIP_SEM_PEDIR"
 
-# 9. Keep-alive: duas requisicoes na mesma conexao do curl
+# 9. Keep-alive: duas requisições na mesma conexão do curl
 OUTPUT=$(curl -s -v "$BASE/" "$BASE/sobre.html" 2>&1)
-check_contains "Keep-alive reutiliza a conexao" "Re-using existing connection" "$OUTPUT"
+check_contains "Keep-alive reutiliza a conexão" "Re-using existing connection" "$OUTPUT"
 
-# 10. Query string nao quebra a resolucao do arquivo
+# 10. Query string não quebra a resolução do arquivo
 STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/style.css?v=2")
 check "Query string e ignorada no caminho" "200" "$STATUS"
 
-# 11. Concorrencia: 20 requisicoes em paralelo, todas 200
+# 11. Concorrência: 20 requisições em paralelo, todas 200
 rm -f /tmp/paralelo.txt
 PIDS=""
 for _ in $(seq 1 20); do
@@ -145,9 +147,145 @@ done
 wait $PIDS
 PARALLEL_OK=$(grep -c '^200$' /tmp/paralelo.txt || true)
 rm -f /tmp/paralelo.txt
-check "20 requisicoes em paralelo retornam 200" "20" "$PARALLEL_OK"
+check "20 requisições em paralelo retornam 200" "20" "$PARALLEL_OK"
 
-# 12. HTTPS com certificado autoassinado gerado na hora
+# 12. Correções de segurança e framing
+HEADERS=$(curl -s -D - -o /dev/null "$BASE/")
+check_contains "Resposta traz X-Content-Type-Options" "X-Content-Type-Options: nosniff" "$HEADERS"
+check_contains "Resposta traz Content-Security-Policy" "Content-Security-Policy:" "$HEADERS"
+
+# Arquivos ocultos nunca são servidos, nem por link simbólico.
+printf 'SEGREDO=nao-servir\n' > www/.env.teste
+ln -sf .env.teste www/atalho-teste.txt
+STATUS=$(curl -s -o /tmp/corpo.html -w '%{http_code}' "$BASE/.env.teste")
+check "GET /.env.teste retorna 404" "404" "$STATUS"
+case "$(cat /tmp/corpo.html)" in *nao-servir*) VAZOU="sim";; *) VAZOU="nao";; esac
+check "Conteúdo do arquivo oculto não vaza" "nao" "$VAZOU"
+STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/atalho-teste.txt")
+check "Link para arquivo oculto retorna 404" "404" "$STATUS"
+rm -f www/.env.teste www/atalho-teste.txt
+
+# HEAD nunca tem corpo, nem em erro nem na API. A prova é crua:
+# depois dos cabeçalhos do HEAD, um GET na mesma conexão tem que
+# responder limpo (se viesse corpo, ele dessincronizaria o GET).
+head_sem_corpo() {
+  python3 - "$PORT" "$1" <<'PYEOF'
+import socket, sys
+sock = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+sock.sendall(("HEAD %s HTTP/1.1\r\nHost: x\r\n\r\n" % sys.argv[2]).encode())
+data = b""
+while b"\r\n\r\n" not in data:
+    chunk = sock.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+status = data.split(b" ")[1].decode()
+sock.sendall(b"GET /api/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+rest = b""
+while True:
+    chunk = sock.recv(4096)
+    if not chunk:
+        break
+    rest += chunk
+print(status, "sincronizado" if b'"status":"ok"' in rest else "dessincronizado")
+PYEOF
+}
+check "HEAD /api/status retorna 405 sem corpo" "405 sincronizado" "$(head_sem_corpo /api/status)"
+check "HEAD inexistente retorna 404 sem corpo" "404 sincronizado" "$(head_sem_corpo /nao-existe.html)"
+check "HEAD / retorna 200 sem corpo" "200 sincronizado" "$(head_sem_corpo /)"
+
+# URI longa demais é 414, não 400.
+LONG_PATH=$(printf 'a%.0s' $(seq 1 2200))
+STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/$LONG_PATH")
+check "URI longa retorna 414" "414" "$STATUS"
+
+# Gzip que não compensa não pode anunciar Content-Encoding nem ETag -gz.
+HEADERS=$(curl -s -H 'Accept-Encoding: gzip' -D - -o /dev/null "$BASE/dados.json")
+case "$HEADERS" in *"Content-Encoding"*) GZIP_PEQUENO="sim";; *) GZIP_PEQUENO="nao";; esac
+check "Arquivo pequeno sem gzip não anuncia Content-Encoding" "nao" "$GZIP_PEQUENO"
+case "$HEADERS" in *"-gz"*) ETAG_GZ="sim";; *) ETAG_GZ="nao";; esac
+check "ETag sem gzip não tem sufixo -gz" "nao" "$ETAG_GZ"
+HEADERS=$(curl -s -H 'Accept-Encoding: xgzip' -D - -o /dev/null "$BASE/style.css")
+case "$HEADERS" in *"Content-Encoding"*) GZIP_SUB="sim";; *) GZIP_SUB="nao";; esac
+check "Accept-Encoding: xgzip não comprime" "nao" "$GZIP_SUB"
+
+# Expect: 100-continue recebe o 100 e o echo funciona.
+BODY=$(curl -s -H 'Expect: 100-continue' -X POST --data 'continuando' "$BASE/api/echo")
+check_contains "POST com Expect: 100-continue funciona" '"conteudo":"continuando"' "$BODY"
+
+# Requisições cruas que o curl não monta: framing inválido vira 400
+# (ou 501 para chunked) e a conexão fecha, sem dessincronizar.
+raw_status() {
+  python3 - "$PORT" "$1" <<'PYEOF'
+import os, socket, sys
+sock = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+sock.sendall(os.fsencode(sys.argv[2]))
+data = b""
+try:
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+except socket.timeout:
+    pass
+print(data.split(b" ")[1].decode() if b" " in data else "sem-resposta")
+PYEOF
+}
+STATUS=$(raw_status $'POST /api/echo HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc')
+check "Content-Length duplicado retorna 400" "400" "$STATUS"
+STATUS=$(raw_status $'POST /api/echo HTTP/1.1\r\nContent-Length: -1\r\n\r\n')
+check "Content-Length negativo retorna 400" "400" "$STATUS"
+STATUS=$(raw_status $'POST /api/echo HTTP/1.1\r\nContent-Length: 3x\r\n\r\nabc')
+check "Content-Length com lixo retorna 400" "400" "$STATUS"
+STATUS=$(raw_status $'GET / HTTP/1.1\nHost: x\n\n')
+check "Cabeçalhos só com LF retornam 400" "400" "$STATUS"
+STATUS=$(raw_status $'POST /api/echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n')
+check "Chunked com Content-Length retorna 400" "400" "$STATUS"
+STATUS=$(raw_status $'POST /api/echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n')
+check "Chunked sem Content-Length retorna 501" "501" "$STATUS"
+
+# Log sanitizado: aspas no alvo viram \x22, sem forjar a linha.
+curl -s --path-as-is -o /dev/null "$BASE/a\"b" || true
+sleep 0.2
+if grep -qF 'a\x22b' "$LOG_FILE"; then LOG_OK="sim"; else LOG_OK="nao"; fi
+check "Log escapa aspas do alvo" "sim" "$LOG_OK"
+
+# Loopback também em IPv6, quando a máquina tem IPv6.
+if python3 -c 'import socket; s=socket.socket(socket.AF_INET6); s.bind(("::1",0))' 2>/dev/null; then
+  STATUS=$(curl -sg -o /dev/null -w '%{http_code}' "http://[::1]:${PORT}/")
+  check "GET via IPv6 ::1 retorna 200" "200" "$STATUS"
+fi
+
+# 13. Encerramento rápido mesmo com conexão keep-alive ociosa aberta.
+IDLE_PORT=$((PORT + 2))
+./build/servidor --port "$IDLE_PORT" --root www >>"$LOG_FILE" 2>&1 &
+IDLE_PID=$!
+for _ in $(seq 1 50); do
+  if curl -s -o /dev/null "http://127.0.0.1:${IDLE_PORT}/"; then break; fi
+  sleep 0.1
+done
+python3 - "$IDLE_PORT" <<'PYEOF' &
+import socket, sys, time
+sock = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+sock.recv(65536)
+time.sleep(10)  # segura a conexão ociosa aberta
+PYEOF
+HOLDER_PID=$!
+sleep 0.5
+kill "$IDLE_PID" 2>/dev/null
+EXITED="nao"
+for _ in $(seq 1 30); do
+  if ! kill -0 "$IDLE_PID" 2>/dev/null; then EXITED="sim"; break; fi
+  sleep 0.1
+done
+check "Encerramento não espera a conexão ociosa" "sim" "$EXITED"
+kill "$HOLDER_PID" 2>/dev/null
+wait "$IDLE_PID" 2>/dev/null
+wait "$HOLDER_PID" 2>/dev/null
+
+# 14. HTTPS com certificado autoassinado gerado na hora
 if command -v openssl >/dev/null 2>&1; then
   TLS_DIR=$(mktemp -d)
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
@@ -167,7 +305,83 @@ if command -v openssl >/dev/null 2>&1; then
   check_contains "HTTPS serve o index.html" "Servidor HTTP/1.1 em C" "$(cat /tmp/corpo-tls.html)"
   BODY=$(curl -sk -X POST --data 'segredo' "https://127.0.0.1:${TLS_PORT}/api/echo")
   check_contains "HTTPS POST /api/echo funciona" '"conteudo":"segredo"' "$BODY"
+  HEADERS=$(curl -sk -D - -o /dev/null "https://127.0.0.1:${TLS_PORT}/")
+  check_contains "HTTPS traz Strict-Transport-Security" "Strict-Transport-Security:" "$HEADERS"
+
+  # Cadeia de certificados: folha + intermediária no mesmo PEM, com
+  # verificação de verdade contra a raiz (sem a intermediária, o
+  # curl recusaria). Só roda se a geração da cadeia funcionar.
+  CHAIN_PORT=$((PORT + 3))
+  if openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+       -keyout "$TLS_DIR/raiz.key" -out "$TLS_DIR/raiz.pem" \
+       -subj "/CN=Raiz Teste" \
+       -addext "basicConstraints=critical,CA:TRUE" >/dev/null 2>&1 && \
+     openssl req -newkey rsa:2048 -nodes \
+       -keyout "$TLS_DIR/inter.key" -out "$TLS_DIR/inter.csr" \
+       -subj "/CN=Intermediaria Teste" >/dev/null 2>&1 && \
+     printf 'basicConstraints=critical,CA:TRUE,pathlen:0\n' > "$TLS_DIR/inter.ext" && \
+     openssl x509 -req -in "$TLS_DIR/inter.csr" -CA "$TLS_DIR/raiz.pem" \
+       -CAkey "$TLS_DIR/raiz.key" -CAcreateserial -days 1 \
+       -out "$TLS_DIR/inter.pem" -extfile "$TLS_DIR/inter.ext" >/dev/null 2>&1 && \
+     openssl req -newkey rsa:2048 -nodes \
+       -keyout "$TLS_DIR/folha.key" -out "$TLS_DIR/folha.csr" \
+       -subj "/CN=localhost" >/dev/null 2>&1 && \
+     printf 'subjectAltName=DNS:localhost\n' > "$TLS_DIR/folha.ext" && \
+     openssl x509 -req -in "$TLS_DIR/folha.csr" -CA "$TLS_DIR/inter.pem" \
+       -CAkey "$TLS_DIR/inter.key" -CAcreateserial -days 1 \
+       -out "$TLS_DIR/folha.pem" -extfile "$TLS_DIR/folha.ext" >/dev/null 2>&1; then
+    cat "$TLS_DIR/folha.pem" "$TLS_DIR/inter.pem" > "$TLS_DIR/cadeia.pem"
+    ./build/servidor --port "$CHAIN_PORT" --root www \
+      --tls-cert "$TLS_DIR/cadeia.pem" --tls-key "$TLS_DIR/folha.key" \
+      >>"$LOG_FILE" 2>&1 &
+    CHAIN_PID=$!
+    for _ in $(seq 1 50); do
+      if curl -sk -o /dev/null "https://127.0.0.1:${CHAIN_PORT}/"; then break; fi
+      sleep 0.1
+    done
+    STATUS=$(curl -s --cacert "$TLS_DIR/raiz.pem" -o /dev/null -w '%{http_code}' "https://localhost:${CHAIN_PORT}/")
+    check "HTTPS com cadeia de certificados verifica" "200" "$STATUS"
+    kill "$CHAIN_PID" 2>/dev/null
+    wait "$CHAIN_PID" 2>/dev/null
+  fi
+
+  # Fila cheia em HTTPS também recebe 503 (8 trabalhadores presos no
+  # handshake + 64 na fila; a próxima conexão é recusada com 503).
+  python3 - "$TLS_PORT" <<'PYEOF' &
+import socket, sys, time
+socks = []
+for _ in range(72):
+    try:
+        socks.append(socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5))
+    except OSError:
+        break
+time.sleep(10)
+PYEOF
+  FLOOD_PID=$!
+  sleep 2
+  STATUS=$(curl -sk --max-time 8 -o /dev/null -w '%{http_code}' "https://127.0.0.1:${TLS_PORT}/")
+  check "Fila cheia em HTTPS retorna 503" "503" "$STATUS"
+  kill "$FLOOD_PID" 2>/dev/null
+  wait "$FLOOD_PID" 2>/dev/null
+  sleep 0.5
+
+  # Encerramento com handshake TLS travado não espera o timeout.
+  python3 - "$TLS_PORT" <<'PYEOF' &
+import socket, sys, time
+sock = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+time.sleep(10)  # conecta e nunca fala TLS
+PYEOF
+  HOLDER_PID=$!
+  sleep 0.5
   kill "$TLS_PID" 2>/dev/null
+  EXITED="nao"
+  for _ in $(seq 1 30); do
+    if ! kill -0 "$TLS_PID" 2>/dev/null; then EXITED="sim"; break; fi
+    sleep 0.1
+  done
+  check "Encerramento não espera handshake TLS travado" "sim" "$EXITED"
+  kill "$HOLDER_PID" 2>/dev/null
+  wait "$HOLDER_PID" 2>/dev/null
   wait "$TLS_PID" 2>/dev/null
   rm -rf "$TLS_DIR"
 fi

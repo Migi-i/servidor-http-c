@@ -11,13 +11,13 @@
     <p class="tag">Sobre</p>
     <h1>Como funciona</h1>
     <p>
-      O servidor escuta em uma porta TCP, aceita conexoes e cria um
-      processo filho para cada cliente. Cada filho le a requisicao,
-      resolve o caminho dentro da pasta www com protecao contra
-      path traversal e responde com o arquivo, o tipo MIME correto
-      e suporte a keep-alive.
+      O servidor escuta em uma porta TCP, aceita conexões e coloca
+      cada cliente na fila de um pool de threads. A thread livre lê
+      a requisição, resolve o caminho dentro da pasta www com
+      proteção contra path traversal e responde com o arquivo, o
+      tipo MIME correto e suporte a keep-alive.
     </p>
-    <p><a href="/">Voltar para a pagina inicial</a></p>
+    <p><a href="/">Voltar para a página inicial</a></p>
   </main>
 </body>
 </html>
